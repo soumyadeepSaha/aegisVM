@@ -13,12 +13,15 @@ const (
 )
 
 var (
-	ErrEmptyTenantID     = errors.New("tenant ID cannot be empty")
-	ErrEmptyKey          = errors.New("idempotency key cannot be empty")
-	ErrEmptyFingerprint  = errors.New("request fingerprint cannot be empty")
-	ErrEmptyOperationID  = errors.New("operation ID cannot be empty")
-	ErrInvalidExpiry     = errors.New("expiry must be in the future")
-	ErrInvalidCompletion = errors.New("only an in-progress record can be completed")
+	ErrEmptyTenantID       = errors.New("tenant ID cannot be empty")
+	ErrEmptyKey            = errors.New("idempotency key cannot be empty")
+	ErrEmptyFingerprint    = errors.New("request fingerprint cannot be empty")
+	ErrEmptyOperationID    = errors.New("operation ID cannot be empty")
+	ErrInvalidExpiry       = errors.New("expiry must be in the future")
+	ErrInvalidCompletion   = errors.New("only an in-progress record can be completed")
+	ErrIdempotencyConflict = errors.New(
+		"idempotency key was already used with a different request",
+	)
 )
 
 // Record represents an idempotent client request.

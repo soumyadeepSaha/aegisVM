@@ -1,0 +1,338 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	applicationvm "github.com/soumyadeepSaha/aegisVM/internal/application/vm"
+	"github.com/soumyadeepSaha/aegisVM/internal/domain/idempotency"
+	domainvm "github.com/soumyadeepSaha/aegisVM/internal/domain/vm"
+)
+
+// VMRepository implements the application VM repository
+// using PostgreSQL.
+type VMRepository struct {
+	pool *pgxpool.Pool
+}
+
+// NewVMRepository constructs a PostgreSQL-backed VM repository.
+func NewVMRepository(pool *pgxpool.Pool) *VMRepository {
+	return &VMRepository{
+		pool: pool,
+	}
+}
+
+// Compile-time check: VMRepository must implement the application contract.
+var _ applicationvm.Repository = (*VMRepository)(nil)
+
+// CreateIdempotently atomically creates a VM, its operation,
+// and its idempotency record.
+func (r *VMRepository) CreateIdempotently(
+	ctx context.Context,
+	command applicationvm.CreateVMCommand,
+) (*applicationvm.CreateVMRepositoryResult, error) {
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("begin VM creation transaction: %w", err)
+	}
+
+	// If the function exits before commit, roll back the transaction.
+	defer func() {
+		_ = tx.Rollback(context.Background())
+	}()
+
+	// 1. Create the operation first.
+	// Its VM reference is temporarily NULL.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO operations (
+			id,
+			tenant_id,
+			operation_type,
+			status
+		)
+		VALUES ($1, $2, 'CREATE_VM', 'PENDING')
+	`,
+		command.OperationID,
+		command.VM.TenantID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert VM operation: %w", err)
+	}
+
+	// 2. Attempt to claim the tenant-scoped idempotency key.
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO idempotency_keys (
+			tenant_id,
+			idempotency_key,
+			request_fingerprint,
+			operation_id,
+			status,
+			expires_at
+		)
+		VALUES ($1, $2, $3, $4, 'IN_PROGRESS', $5)
+		ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+	`,
+		command.VM.TenantID,
+		command.IdempotencyKey,
+		command.Fingerprint,
+		command.OperationID,
+		command.ExpiresAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("claim idempotency key: %w", err)
+	}
+
+	// Another request already owns this key.
+	if tag.RowsAffected() == 0 {
+		if err := tx.Rollback(ctx); err != nil {
+			return nil, fmt.Errorf("rollback duplicate request: %w", err)
+		}
+
+		return r.loadExistingRequest(
+			ctx,
+			command.VM.TenantID,
+			command.IdempotencyKey,
+			command.Fingerprint,
+		)
+	}
+
+	// 3. Insert the VM.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO virtual_machines (
+			id,
+			tenant_id,
+			cpu,
+			memory_mb,
+			state,
+			version,
+			created_at,
+			updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`,
+		command.VM.ID,
+		command.VM.TenantID,
+		command.VM.CPU,
+		command.VM.MemoryMB,
+		command.VM.State,
+		command.VM.Version,
+		command.VM.CreatedAt,
+		command.VM.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert VM: %w", err)
+	}
+
+	// 4. Associate the operation with the newly created VM.
+	tag, err = tx.Exec(ctx, `
+		UPDATE operations
+		SET vm_id = $1,
+		    updated_at = NOW()
+		WHERE id = $2
+		  AND tenant_id = $3
+	`,
+		command.VM.ID,
+		command.OperationID,
+		command.VM.TenantID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("associate VM with operation: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return nil, fmt.Errorf("expected to update one operation, updated %d", tag.RowsAffected())
+	}
+
+	// 5. The request is now durably accepted.
+	// This does NOT mean VM provisioning has finished.
+	tag, err = tx.Exec(ctx, `
+		UPDATE idempotency_keys
+		SET status = 'COMPLETED'
+		WHERE tenant_id = $1
+		  AND idempotency_key = $2
+	`,
+		command.VM.TenantID,
+		command.IdempotencyKey,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("complete idempotency record: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return nil, fmt.Errorf("expected to complete one idempotency record, updated %d", tag.RowsAffected())
+	}
+
+	// 6. All three records become visible together.
+	if err := tx.Commit(ctx); err != nil {
+		return r.resolveCommitOutcome(
+			command.VM.TenantID,
+			command.IdempotencyKey,
+			command.Fingerprint,
+			err,
+		)
+	}
+
+	return &applicationvm.CreateVMRepositoryResult{
+		VM:          command.VM,
+		OperationID: command.OperationID,
+		Replayed:    false,
+	}, nil
+}
+
+// resolveCommitOutcome checks whether PostgreSQL committed the transaction
+// even though the application did not receive commit confirmation.
+func (r *VMRepository) resolveCommitOutcome(
+	tenantID string,
+	key string,
+	fingerprint string,
+	commitErr error,
+) (*applicationvm.CreateVMRepositoryResult, error) {
+
+	// Use a fresh context because the original request context
+	// may already be cancelled or expired.
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		2*time.Second,
+	)
+	defer cancel()
+
+	var existingFingerprint string
+
+	err := r.pool.QueryRow(ctx, `
+        SELECT request_fingerprint
+        FROM idempotency_keys
+        WHERE tenant_id = $1
+          AND idempotency_key = $2
+    `, tenantID, key).Scan(&existingFingerprint)
+
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf(
+				"%w: commit error: %v; idempotency record not visible during recovery lookup",
+				applicationvm.ErrCommitOutcomeUnknown,
+				commitErr,
+			)
+		}
+
+		return nil, fmt.Errorf(
+			"%w: commit error: %v; recovery lookup failed: %v",
+			applicationvm.ErrCommitOutcomeUnknown,
+			commitErr,
+			err,
+		)
+	}
+
+	// The key exists, but it belongs to a different request.
+	if existingFingerprint != fingerprint {
+		return nil, idempotency.ErrIdempotencyConflict
+	}
+
+	// The key and fingerprint match. Recover the original result.
+	result, err := r.loadExistingRequest(
+		ctx,
+		tenantID,
+		key,
+		fingerprint,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"%w: commit error: %v; could not recover original VM: %v",
+			applicationvm.ErrCommitOutcomeUnknown,
+			commitErr,
+			err,
+		)
+	}
+
+	return result, nil
+}
+
+// loadExistingRequest returns the original VM and operation
+// when a tenant retries an existing idempotency key.
+func (r *VMRepository) loadExistingRequest(
+	ctx context.Context,
+	tenantID string,
+	key string,
+	fingerprint string,
+) (*applicationvm.CreateVMRepositoryResult, error) {
+
+	var (
+		existingFingerprint string
+		operationID         string
+	)
+
+	err := r.pool.QueryRow(ctx, `
+		SELECT request_fingerprint, operation_id
+		FROM idempotency_keys
+		WHERE tenant_id = $1
+		  AND idempotency_key = $2
+	`,
+		tenantID,
+		key,
+	).Scan(&existingFingerprint, &operationID)
+
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, fmt.Errorf("idempotency record disappeared after conflict")
+		}
+		return nil, fmt.Errorf("load existing idempotency record: %w", err)
+	}
+
+	// Same key, different request contents: reject it.
+	if existingFingerprint != fingerprint {
+		return nil, idempotency.ErrIdempotencyConflict
+	}
+
+	// Same key and same fingerprint: return the original VM.
+	var (
+		machine domainvm.VM
+		state   string
+	)
+
+	err = r.pool.QueryRow(ctx, `
+		SELECT
+			vm.id,
+			vm.tenant_id,
+			vm.cpu,
+			vm.memory_mb,
+			vm.state,
+			vm.version,
+			vm.created_at,
+			vm.updated_at
+		FROM operations o
+		JOIN virtual_machines vm
+		  ON vm.id = o.vm_id
+		 AND vm.tenant_id = o.tenant_id
+		WHERE o.id = $1
+		  AND o.tenant_id = $2
+	`,
+		operationID,
+		tenantID,
+	).Scan(
+		&machine.ID,
+		&machine.TenantID,
+		&machine.CPU,
+		&machine.MemoryMB,
+		&state,
+		&machine.Version,
+		&machine.CreatedAt,
+		&machine.UpdatedAt,
+	)
+
+	if err != nil {
+		return nil, fmt.Errorf("load original VM for idempotent replay: %w", err)
+	}
+
+	machine.State = domainvm.State(state)
+
+	return &applicationvm.CreateVMRepositoryResult{
+		VM:          &machine,
+		OperationID: operationID,
+		Replayed:    true,
+	}, nil
+}
