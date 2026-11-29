@@ -4,7 +4,6 @@ import "testing"
 
 func TestRequestFingerprintDeterministic(t *testing.T) {
 	input := CreateVMInput{
-		ID:       "vm-001",
 		TenantID: "tenant-001",
 		CPU:      2,
 		MemoryMB: 4096,
@@ -12,26 +11,25 @@ func TestRequestFingerprintDeterministic(t *testing.T) {
 
 	first, err := RequestFingerprint(input)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("generate first fingerprint: %v", err)
 	}
 
 	second, err := RequestFingerprint(input)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("generate second fingerprint: %v", err)
 	}
 
 	if first != second {
-		t.Errorf("identical requests produced different fingerprints")
+		t.Fatal("identical requests should produce identical fingerprints")
 	}
 
 	if len(first) != 64 {
-		t.Errorf("expected 64 hexadecimal characters, got %d", len(first))
+		t.Fatalf("expected 64-character SHA-256 hash, got %d", len(first))
 	}
 }
 
-func TestRequestFingerprintChangesWhenInputChanges(t *testing.T) {
+func TestRequestFingerprintChangesWhenConfigurationChanges(t *testing.T) {
 	original := CreateVMInput{
-		ID:       "vm-001",
 		TenantID: "tenant-001",
 		CPU:      2,
 		MemoryMB: 4096,
@@ -51,13 +49,12 @@ func TestRequestFingerprintChangesWhenInputChanges(t *testing.T) {
 	}
 
 	if first == second {
-		t.Error("different requests produced the same fingerprint")
+		t.Error("different CPU configurations should produce different fingerprints")
 	}
 }
 
-func TestRequestFingerprintChangesForDifferentTenants(t *testing.T) {
+func TestRequestFingerprintIncludesTenantID(t *testing.T) {
 	firstInput := CreateVMInput{
-		ID:       "vm-001",
 		TenantID: "tenant-001",
 		CPU:      2,
 		MemoryMB: 4096,
@@ -77,6 +74,32 @@ func TestRequestFingerprintChangesForDifferentTenants(t *testing.T) {
 	}
 
 	if first == second {
-		t.Error("different tenants produced the same fingerprint")
+		t.Error("different tenants should produce different fingerprints")
+	}
+}
+
+func TestRequestFingerprintIgnoresIdempotencyKey(t *testing.T) {
+	firstInput := CreateVMInput{
+		TenantID:       "tenant-001",
+		CPU:            2,
+		MemoryMB:       4096,
+		IdempotencyKey: "request-001",
+	}
+
+	secondInput := firstInput
+	secondInput.IdempotencyKey = "request-002"
+
+	first, err := RequestFingerprint(firstInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := RequestFingerprint(secondInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if first != second {
+		t.Error("idempotency key should not be part of the request fingerprint")
 	}
 }

@@ -149,7 +149,27 @@ func (r *VMRepository) CreateIdempotently(
 		return nil, fmt.Errorf("expected to update one operation, updated %d", tag.RowsAffected())
 	}
 
-	// 5. The request is now durably accepted.
+	// 5. Create the durable provisioning job.
+	// This is part of the same transaction as VM and operation creation.
+	_, err = tx.Exec(ctx, `
+    INSERT INTO jobs (
+        id,
+        tenant_id,
+        operation_id,
+        job_type,
+        status
+    )
+    VALUES ($1, $2, $3, 'CREATE_VM', 'PENDING')
+`,
+		command.JobID,
+		command.VM.TenantID,
+		command.OperationID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert VM provisioning job: %w", err)
+	}
+
+	// 6. The request is now durably accepted.
 	// This does NOT mean VM provisioning has finished.
 	tag, err = tx.Exec(ctx, `
 		UPDATE idempotency_keys
@@ -168,7 +188,7 @@ func (r *VMRepository) CreateIdempotently(
 		return nil, fmt.Errorf("expected to complete one idempotency record, updated %d", tag.RowsAffected())
 	}
 
-	// 6. All three records become visible together.
+	// 7. All three records become visible together.
 	if err := tx.Commit(ctx); err != nil {
 		return r.resolveCommitOutcome(
 			command.VM.TenantID,

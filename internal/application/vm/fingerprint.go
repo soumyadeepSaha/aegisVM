@@ -6,10 +6,9 @@ import (
 	"encoding/json"
 )
 
-// fingerprintPayload represents the meaningful
-// configuration of a VM creation request.
+// fingerprintPayload contains only client-controlled
+// configuration that determines the requested VM.
 type fingerprintPayload struct {
-	ID       string `json:"id"`
 	TenantID string `json:"tenant_id"`
 	CPU      int    `json:"cpu"`
 	MemoryMB int    `json:"memory_mb"`
@@ -19,7 +18,6 @@ type fingerprintPayload struct {
 // fingerprint for a VM creation request.
 func RequestFingerprint(input CreateVMInput) (string, error) {
 	payload := fingerprintPayload{
-		ID:       input.ID,
 		TenantID: input.TenantID,
 		CPU:      input.CPU,
 		MemoryMB: input.MemoryMB,

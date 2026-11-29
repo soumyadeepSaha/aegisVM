@@ -6,11 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	applicationvm "github.com/soumyadeepSaha/aegisVM/internal/application/vm"
 	"github.com/soumyadeepSaha/aegisVM/internal/domain/idempotency"
@@ -80,7 +81,16 @@ func setupVMIntegrationTest(
 		)
 		defer cleanupCancel()
 
+		// Jobs reference operations, so jobs must be deleted first.
 		_, err := pool.Exec(cleanupCtx,
+			`DELETE FROM jobs WHERE tenant_id = $1`,
+			tenantID,
+		)
+		if err != nil {
+			t.Errorf("clean up jobs: %v", err)
+		}
+
+		_, err = pool.Exec(cleanupCtx,
 			`DELETE FROM idempotency_keys WHERE tenant_id = $1`,
 			tenantID,
 		)
@@ -88,6 +98,7 @@ func setupVMIntegrationTest(
 			t.Errorf("clean up idempotency records: %v", err)
 		}
 
+		// Operations reference VMs, so delete operations before VMs.
 		_, err = pool.Exec(cleanupCtx,
 			`DELETE FROM operations WHERE tenant_id = $1`,
 			tenantID,
@@ -152,7 +163,6 @@ func newIntegrationCommand(
 	}
 
 	input := applicationvm.CreateVMInput{
-		ID:       vmID,
 		TenantID: tenantID,
 		CPU:      cpu,
 		MemoryMB: memoryMB,
@@ -166,6 +176,7 @@ func newIntegrationCommand(
 	return applicationvm.CreateVMCommand{
 		VM:             machine,
 		OperationID:    operationID,
+		JobID:          integrationTestID(t, "job"),
 		IdempotencyKey: key,
 		Fingerprint:    fingerprint,
 		ExpiresAt:      time.Now().UTC().Add(24 * time.Hour),
@@ -248,9 +259,9 @@ func TestVMRepositoryIdempotencyIntegration(t *testing.T) {
 		)
 	}
 
-	// Verify that only one VM, operation and idempotency
-	// record were created.
-	var vmCount, operationCount, keyCount int
+	// Verify that only one VM, operation, idempotency
+	// record and durable job were created.
+	var vmCount, operationCount, keyCount, jobCount int
 
 	err = pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM virtual_machines
@@ -277,10 +288,22 @@ func TestVMRepositoryIdempotencyIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if vmCount != 1 || operationCount != 1 || keyCount != 1 {
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM jobs
+		WHERE tenant_id = $1
+		  AND operation_id = $2
+	`, tenantID, first.OperationID).Scan(&jobCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if vmCount != 1 ||
+		operationCount != 1 ||
+		keyCount != 1 ||
+		jobCount != 1 {
 		t.Fatalf(
-			"unexpected record counts: VMs=%d operations=%d keys=%d",
-			vmCount, operationCount, keyCount,
+			"unexpected record counts: VMs=%d operations=%d keys=%d jobs=%d",
+			vmCount, operationCount, keyCount, jobCount,
 		)
 	}
 }
@@ -373,6 +396,22 @@ func TestVMRepositoryRollbackIntegration(t *testing.T) {
 
 	if keyCount != 0 {
 		t.Errorf("expected 0 idempotency records after rollback, got %d", keyCount)
+	}
+
+	// Verify that no durable job survived the failed transaction.
+	var jobCount int
+
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM jobs
+		WHERE tenant_id = $1 AND operation_id = $2
+	`, tenantID, operationID).Scan(&jobCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if jobCount != 0 {
+		t.Errorf("expected 0 jobs after rollback, got %d", jobCount)
 	}
 }
 
@@ -489,7 +528,7 @@ func TestVMRepositoryConcurrentIdempotencyIntegration(t *testing.T) {
 		t.Fatal("expected one original operation ID")
 	}
 
-	var vmCount, operationCount, keyCount int
+	var vmCount, operationCount, keyCount, jobCount int
 
 	err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM virtual_machines
@@ -516,19 +555,31 @@ func TestVMRepositoryConcurrentIdempotencyIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if vmCount != 1 || operationCount != 1 || keyCount != 1 {
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM jobs
+		WHERE tenant_id = $1
+	`, tenantID).Scan(&jobCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if vmCount != 1 ||
+		operationCount != 1 ||
+		keyCount != 1 ||
+		jobCount != 1 {
 		t.Errorf(
-			"expected one record of each type; VMs=%d operations=%d keys=%d",
+			"expected one record of each type; VMs=%d operations=%d keys=%d jobs=%d",
 			vmCount,
 			operationCount,
 			keyCount,
+			jobCount,
 		)
 	}
 }
 
 func TestVMRepositoryCommitOutcomeRecoveryIntegration(t *testing.T) {
 	t.Run("recovers committed request", func(t *testing.T) {
-		repo, _, tenantID := setupVMIntegrationTest(t)
+		repo, pool, tenantID := setupVMIntegrationTest(t)
 
 		ctx, cancel := context.WithTimeout(
 			context.Background(), 10*time.Second,
@@ -576,6 +627,22 @@ func TestVMRepositoryCommitOutcomeRecoveryIntegration(t *testing.T) {
 		if recovered.OperationID != original.OperationID {
 			t.Errorf("expected operation %s, got %s",
 				original.OperationID, recovered.OperationID)
+		}
+
+		// Recovery must not create a second durable job.
+		var jobCount int
+
+		err = pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM jobs
+			WHERE tenant_id = $1 AND operation_id = $2
+		`, tenantID, original.OperationID).Scan(&jobCount)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if jobCount != 1 {
+			t.Errorf("expected 1 durable job after recovery, got %d", jobCount)
 		}
 	})
 

@@ -41,7 +41,6 @@ func (r *fakeRepository) CreateIdempotently(
 
 func validInput() CreateVMInput {
 	return CreateVMInput{
-		ID:             "vm-001",
 		TenantID:       "tenant-001",
 		CPU:            2,
 		MemoryMB:       4096,
@@ -63,12 +62,24 @@ func TestCreateVMUseCaseSuccess(t *testing.T) {
 		t.Fatal("expected VM result, got nil")
 	}
 
+	if result.VM.ID == "" {
+		t.Error("expected server-generated VM ID")
+	}
+
+	if result.VM.TenantID != "tenant-001" {
+		t.Errorf("expected tenant-001, got %s", result.VM.TenantID)
+	}
+
 	if result.VM.State != domainvm.StateRequested {
 		t.Errorf("expected REQUESTED, got %s", result.VM.State)
 	}
 
 	if result.OperationID == "" {
 		t.Error("expected operation ID")
+	}
+
+	if result.OperationID == result.VM.ID {
+		t.Error("VM ID and operation ID should be different")
 	}
 
 	if result.Replayed {
@@ -88,17 +99,17 @@ func TestCreateVMUseCaseSuccess(t *testing.T) {
 	}
 }
 
-func TestCreateVMUseCaseInvalidInput(t *testing.T) {
+func TestCreateVMUseCaseInvalidCPU(t *testing.T) {
 	repo := &fakeRepository{}
 	useCase := NewCreateVMUseCase(repo)
 
 	input := validInput()
-	input.ID = ""
+	input.CPU = 0
 
 	result, err := useCase.Execute(context.Background(), input)
 
-	if !errors.Is(err, domainvm.ErrInvalidVMID) {
-		t.Fatalf("expected invalid VM ID error, got %v", err)
+	if !errors.Is(err, domainvm.ErrInvalidCPU) {
+		t.Fatalf("expected invalid CPU error, got %v", err)
 	}
 
 	if result != nil {
@@ -158,7 +169,7 @@ func TestCreateVMUseCaseRepositoryFailure(t *testing.T) {
 
 func TestCreateVMUseCaseReplayedRequest(t *testing.T) {
 	originalVM, err := domainvm.NewVM(
-		"vm-001",
+		"vm-original",
 		"tenant-001",
 		2,
 		4096,
