@@ -1,0 +1,549 @@
+package provisioning
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/soumyadeepSaha/aegisVM/internal/application/jobs"
+	appruntime "github.com/soumyadeepSaha/aegisVM/internal/application/runtime"
+	domainvm "github.com/soumyadeepSaha/aegisVM/internal/domain/vm"
+)
+
+type fakeProvisioningRepository struct {
+	machine *domainvm.VM
+	states  []domainvm.State
+}
+
+func (r *fakeProvisioningRepository) GetByOperation(
+	ctx context.Context,
+	tenantID string,
+	operationID string,
+) (*domainvm.VM, error) {
+	if r.machine == nil {
+		return nil, ErrVMNotFound
+	}
+
+	if r.machine.TenantID != tenantID {
+		return nil, ErrVMNotFound
+	}
+
+	return cloneVM(r.machine), nil
+}
+
+func (r *fakeProvisioningRepository) UpdateState(
+	ctx context.Context,
+	machine *domainvm.VM,
+	expectedVersion int64,
+) error {
+	if r.machine == nil {
+		return ErrVMNotFound
+	}
+
+	if r.machine.Version != expectedVersion {
+		return ErrConcurrentVMUpdate
+	}
+
+	if machine.Version != expectedVersion+1 {
+		return errors.New("invalid version increment")
+	}
+
+	r.machine = cloneVM(machine)
+	r.states = append(r.states, machine.State)
+
+	return nil
+}
+
+func cloneVM(machine *domainvm.VM) *domainvm.VM {
+	copy := *machine
+	return &copy
+}
+
+type fakeRuntime struct {
+	instance *appruntime.RuntimeInstance
+
+	createCalls       int
+	startCalls        int
+	inspectCalls      int
+	instanceCreations int
+
+	createError  error
+	startError   error
+	inspectError error
+
+	// inspectErrors allows individual Inspect calls to fail.
+	// Errors are consumed in order, allowing one-time failures.
+	inspectErrors []error
+}
+
+func (r *fakeRuntime) Create(
+	ctx context.Context,
+	spec appruntime.RuntimeSpec,
+) (*appruntime.RuntimeInstance, error) {
+	r.createCalls++
+
+	if r.createError != nil {
+		return nil, r.createError
+	}
+
+	// Create only one actual runtime instance per VM.
+	// Subsequent calls return the existing instance.
+	if r.instance == nil {
+		r.instanceCreations++
+
+		r.instance = &appruntime.RuntimeInstance{
+			ID:          "sim-" + spec.VMID,
+			VMID:        spec.VMID,
+			TenantID:    spec.TenantID,
+			CPU:         spec.CPU,
+			MemoryMB:    spec.MemoryMB,
+			RuntimeType: appruntime.RuntimeTypeSimulator,
+			State:       appruntime.RuntimeStateCreated,
+		}
+	}
+
+	instance := *r.instance
+	return &instance, nil
+}
+
+func (r *fakeRuntime) Start(
+	ctx context.Context,
+	vmID string,
+) error {
+	r.startCalls++
+
+	if r.startError != nil {
+		return r.startError
+	}
+
+	if r.instance == nil {
+		return appruntime.ErrRuntimeNotFound
+	}
+
+	r.instance.State = appruntime.RuntimeStateRunning
+	return nil
+}
+
+func (r *fakeRuntime) Stop(
+	ctx context.Context,
+	vmID string,
+) error {
+	return nil
+}
+
+func (r *fakeRuntime) Terminate(
+	ctx context.Context,
+	vmID string,
+) error {
+	return nil
+}
+
+func (r *fakeRuntime) Inspect(
+	ctx context.Context,
+	vmID string,
+) (*appruntime.RuntimeInstance, error) {
+	r.inspectCalls++
+
+	// Consume queued inspection errors first.
+	if len(r.inspectErrors) > 0 {
+		err := r.inspectErrors[0]
+		r.inspectErrors = r.inspectErrors[1:]
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if r.inspectError != nil {
+		return nil, r.inspectError
+	}
+
+	if r.instance == nil {
+		return nil, appruntime.ErrRuntimeNotFound
+	}
+
+	instance := *r.instance
+	return &instance, nil
+}
+
+func newTestVM(t *testing.T, state domainvm.State) *domainvm.VM {
+	t.Helper()
+
+	machine, err := domainvm.NewVM(
+		"vm-test-123",
+		"tenant-test-123",
+		2,
+		2048,
+	)
+	if err != nil {
+		t.Fatalf("NewVM() error = %v", err)
+	}
+
+	for machine.State != state {
+		var next domainvm.State
+
+		switch machine.State {
+		case domainvm.StateRequested:
+			next = domainvm.StateScheduling
+
+		case domainvm.StateScheduling:
+			if state == domainvm.StateFailed {
+				next = domainvm.StateFailed
+			} else {
+				next = domainvm.StateProvisioning
+			}
+
+		case domainvm.StateProvisioning:
+			next = domainvm.StateRunning
+
+		default:
+			t.Fatalf(
+				"cannot prepare test VM in state %s",
+				state,
+			)
+		}
+
+		if err := machine.Transition(next); err != nil {
+			t.Fatalf("Transition() error = %v", err)
+		}
+	}
+
+	return machine
+}
+
+func newTestJob() jobs.Job {
+	return jobs.Job{
+		ID:          "job-test-123",
+		TenantID:    "tenant-test-123",
+		OperationID: "operation-test-123",
+		Type:        jobs.JobTypeCreateVM,
+	}
+}
+
+func TestCreateVMHandlerSuccessfullyProvisionsVM(t *testing.T) {
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateRequested),
+	}
+	runtime := &fakeRuntime{}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	err = handler.Handle(context.Background(), newTestJob())
+	if err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+
+	if repo.machine.State != domainvm.StateRunning {
+		t.Fatalf("VM state = %s, want RUNNING", repo.machine.State)
+	}
+
+	expectedStates := []domainvm.State{
+		domainvm.StateScheduling,
+		domainvm.StateProvisioning,
+		domainvm.StateRunning,
+	}
+
+	if len(repo.states) != len(expectedStates) {
+		t.Fatalf("persisted states = %v, want %v", repo.states, expectedStates)
+	}
+
+	for i, expected := range expectedStates {
+		if repo.states[i] != expected {
+			t.Errorf(
+				"persisted state[%d] = %s, want %s",
+				i,
+				repo.states[i],
+				expected,
+			)
+		}
+	}
+
+	if runtime.createCalls != 1 {
+		t.Errorf("Create() calls = %d, want 1", runtime.createCalls)
+	}
+
+	if runtime.startCalls != 1 {
+		t.Errorf("Start() calls = %d, want 1", runtime.startCalls)
+	}
+
+	if runtime.inspectCalls != 1 {
+		t.Errorf("Inspect() calls = %d, want 1", runtime.inspectCalls)
+	}
+
+	if runtime.instanceCreations != 1 {
+		t.Errorf(
+			"runtime instances created = %d, want 1",
+			runtime.instanceCreations,
+		)
+	}
+}
+
+func TestCreateVMHandlerResumesProvisioning(t *testing.T) {
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateProvisioning),
+	}
+	runtime := &fakeRuntime{}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	if err := handler.Handle(context.Background(), newTestJob()); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+
+	if repo.machine.State != domainvm.StateRunning {
+		t.Fatalf("VM state = %s, want RUNNING", repo.machine.State)
+	}
+
+	if len(repo.states) != 1 || repo.states[0] != domainvm.StateRunning {
+		t.Errorf("persisted states = %v, want [RUNNING]", repo.states)
+	}
+}
+
+func TestCreateVMHandlerAlreadyRunning(t *testing.T) {
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateRunning),
+	}
+	runtime := &fakeRuntime{
+		instance: &appruntime.RuntimeInstance{
+			ID:          "sim-vm-test-123",
+			VMID:        "vm-test-123",
+			TenantID:    "tenant-test-123",
+			CPU:         2,
+			MemoryMB:    2048,
+			RuntimeType: appruntime.RuntimeTypeSimulator,
+			State:       appruntime.RuntimeStateRunning,
+		},
+	}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	if err := handler.Handle(context.Background(), newTestJob()); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+
+	if len(repo.states) != 0 {
+		t.Errorf("unexpected VM state updates: %v", repo.states)
+	}
+
+	if runtime.inspectCalls != 1 {
+		t.Errorf("Inspect() calls = %d, want 1", runtime.inspectCalls)
+	}
+}
+
+func TestCreateVMHandlerRejectsUnsupportedJobType(t *testing.T) {
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateRequested),
+	}
+	runtime := &fakeRuntime{}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	job := newTestJob()
+	job.Type = jobs.JobTypeStopVM
+
+	err = handler.Handle(context.Background(), job)
+
+	if err == nil {
+		t.Fatal("expected unsupported job type error")
+	}
+
+	if !jobs.IsPermanent(err) {
+		t.Error("expected permanent error")
+	}
+
+	if runtime.createCalls != 0 {
+		t.Errorf("Create() calls = %d, want 0", runtime.createCalls)
+	}
+}
+
+func TestCreateVMHandlerRejectsFailedVM(t *testing.T) {
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateFailed),
+	}
+	runtime := &fakeRuntime{}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	err = handler.Handle(context.Background(), newTestJob())
+
+	if err == nil {
+		t.Fatal("expected failed VM provisioning error")
+	}
+
+	if !jobs.IsPermanent(err) {
+		t.Error("expected permanent error")
+	}
+
+	if runtime.createCalls != 0 {
+		t.Errorf("Create() calls = %d, want 0", runtime.createCalls)
+	}
+}
+
+func TestCreateVMHandlerRetriesTemporaryRuntimeError(t *testing.T) {
+	transientErr := errors.New("temporary runtime failure")
+
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateProvisioning),
+	}
+	runtime := &fakeRuntime{
+		createError: transientErr,
+	}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	err = handler.Handle(context.Background(), newTestJob())
+
+	if !errors.Is(err, transientErr) {
+		t.Fatalf("Handle() error = %v, want %v", err, transientErr)
+	}
+
+	if jobs.IsPermanent(err) {
+		t.Error("temporary runtime error should not be permanent")
+	}
+
+	if repo.machine.State != domainvm.StateProvisioning {
+		t.Errorf("VM state = %s, want PROVISIONING", repo.machine.State)
+	}
+}
+
+func TestCreateVMHandlerRetryDoesNotCreateDuplicateRuntime(t *testing.T) {
+	transientErr := errors.New("temporary inspect failure")
+
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateProvisioning),
+	}
+
+	runtime := &fakeRuntime{
+		inspectErrors: []error{transientErr},
+	}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	job := newTestJob()
+
+	// First attempt:
+	// Create succeeds, Start succeeds, Inspect fails temporarily.
+	err = handler.Handle(context.Background(), job)
+
+	if !errors.Is(err, transientErr) {
+		t.Fatalf("first Handle() error = %v, want %v", err, transientErr)
+	}
+
+	if repo.machine.State != domainvm.StateProvisioning {
+		t.Fatalf(
+			"VM state after first attempt = %s, want PROVISIONING",
+			repo.machine.State,
+		)
+	}
+
+	if runtime.instance == nil {
+		t.Fatal("runtime instance should exist after first attempt")
+	}
+
+	if runtime.instance.State != appruntime.RuntimeStateRunning {
+		t.Fatalf(
+			"runtime state after first attempt = %s, want RUNNING",
+			runtime.instance.State,
+		)
+	}
+
+	if runtime.instanceCreations != 1 {
+		t.Fatalf(
+			"runtime instances after first attempt = %d, want 1",
+			runtime.instanceCreations,
+		)
+	}
+
+	// Second attempt:
+	// Create must return the existing instance, not create another one.
+	err = handler.Handle(context.Background(), job)
+	if err != nil {
+		t.Fatalf("second Handle() error = %v", err)
+	}
+
+	if repo.machine.State != domainvm.StateRunning {
+		t.Fatalf(
+			"VM state after retry = %s, want RUNNING",
+			repo.machine.State,
+		)
+	}
+
+	if runtime.createCalls != 2 {
+		t.Errorf("Create() calls = %d, want 2", runtime.createCalls)
+	}
+
+	if runtime.instanceCreations != 1 {
+		t.Errorf(
+			"runtime instances created = %d, want exactly 1",
+			runtime.instanceCreations,
+		)
+	}
+
+	if runtime.startCalls != 2 {
+		t.Errorf("Start() calls = %d, want 2", runtime.startCalls)
+	}
+
+	if runtime.inspectCalls != 2 {
+		t.Errorf("Inspect() calls = %d, want 2", runtime.inspectCalls)
+	}
+}
+
+func TestCreateVMHandlerRejectsNilDependencies(t *testing.T) {
+	_, err := NewCreateVMHandler(nil, &fakeRuntime{})
+
+	if !errors.Is(err, ErrInvalidHandlerDependencies) {
+		t.Errorf("error = %v, want ErrInvalidHandlerDependencies", err)
+	}
+
+	_, err = NewCreateVMHandler(&fakeProvisioningRepository{}, nil)
+
+	if !errors.Is(err, ErrInvalidHandlerDependencies) {
+		t.Errorf("error = %v, want ErrInvalidHandlerDependencies", err)
+	}
+}
+
+func TestCreateVMHandlerRejectsWrongTenant(t *testing.T) {
+	repo := &fakeProvisioningRepository{
+		machine: newTestVM(t, domainvm.StateRequested),
+	}
+	runtime := &fakeRuntime{}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	job := newTestJob()
+	job.TenantID = "different-tenant"
+
+	err = handler.Handle(context.Background(), job)
+
+	if err == nil {
+		t.Fatal("expected tenant validation error")
+	}
+
+	if !jobs.IsPermanent(err) {
+		t.Error("expected permanent error")
+	}
+}

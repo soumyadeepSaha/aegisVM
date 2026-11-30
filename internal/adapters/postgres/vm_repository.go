@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	applicationprovisioning "github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
 	applicationvm "github.com/soumyadeepSaha/aegisVM/internal/application/vm"
 	"github.com/soumyadeepSaha/aegisVM/internal/domain/idempotency"
 	domainvm "github.com/soumyadeepSaha/aegisVM/internal/domain/vm"
@@ -27,8 +28,124 @@ func NewVMRepository(pool *pgxpool.Pool) *VMRepository {
 	}
 }
 
-// Compile-time check: VMRepository must implement the application contract.
-var _ applicationvm.Repository = (*VMRepository)(nil)
+// Compile-time checks: VMRepository must implement both application contracts.
+var (
+	_ applicationvm.Repository           = (*VMRepository)(nil)
+	_ applicationprovisioning.Repository = (*VMRepository)(nil)
+)
+
+// GetByOperation loads the VM associated with a tenant-scoped operation.
+func (r *VMRepository) GetByOperation(
+	ctx context.Context,
+	tenantID string,
+	operationID string,
+) (*domainvm.VM, error) {
+	if tenantID == "" || operationID == "" {
+		return nil, fmt.Errorf("tenant ID and operation ID are required")
+	}
+
+	var (
+		machine domainvm.VM
+		state   string
+	)
+
+	err := r.pool.QueryRow(ctx, `
+		SELECT
+			vm.id,
+			vm.tenant_id,
+			vm.cpu,
+			vm.memory_mb,
+			vm.state,
+			vm.version,
+			vm.created_at,
+			vm.updated_at
+		FROM operations o
+		JOIN virtual_machines vm
+			ON vm.id = o.vm_id
+			AND vm.tenant_id = o.tenant_id
+		WHERE o.id = $1
+			AND o.tenant_id = $2
+			AND o.operation_type = 'CREATE_VM'
+	`,
+		operationID,
+		tenantID,
+	).Scan(
+		&machine.ID,
+		&machine.TenantID,
+		&machine.CPU,
+		&machine.MemoryMB,
+		&state,
+		&machine.Version,
+		&machine.CreatedAt,
+		&machine.UpdatedAt,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf(
+			"%w: operation %s",
+			applicationprovisioning.ErrVMNotFound,
+			operationID,
+		)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("load VM by operation: %w", err)
+	}
+
+	machine.State = domainvm.State(state)
+
+	return &machine, nil
+}
+
+// UpdateState persists a VM state transition using optimistic locking.
+func (r *VMRepository) UpdateState(
+	ctx context.Context,
+	machine *domainvm.VM,
+	expectedVersion int64,
+) error {
+	if machine == nil {
+		return fmt.Errorf("VM cannot be nil")
+	}
+
+	if machine.ID == "" || machine.TenantID == "" {
+		return fmt.Errorf("VM ID and tenant ID are required")
+	}
+
+	if expectedVersion <= 0 || machine.Version != expectedVersion+1 {
+		return fmt.Errorf("invalid VM version transition")
+	}
+
+	if machine.UpdatedAt.IsZero() {
+		return fmt.Errorf("VM updated timestamp is required")
+	}
+
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE virtual_machines
+		SET state = $1,
+			version = $2,
+			updated_at = $3
+		WHERE id = $4
+			AND tenant_id = $5
+			AND version = $6
+	`,
+		machine.State,
+		machine.Version,
+		machine.UpdatedAt,
+		machine.ID,
+		machine.TenantID,
+		expectedVersion,
+	)
+
+	if err != nil {
+		return fmt.Errorf("update VM state: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return applicationprovisioning.ErrConcurrentVMUpdate
+	}
+
+	return nil
+}
 
 // CreateIdempotently atomically creates a VM, its operation,
 // and its idempotency record.
@@ -133,9 +250,9 @@ func (r *VMRepository) CreateIdempotently(
 	tag, err = tx.Exec(ctx, `
 		UPDATE operations
 		SET vm_id = $1,
-		    updated_at = NOW()
+			updated_at = NOW()
 		WHERE id = $2
-		  AND tenant_id = $3
+			AND tenant_id = $3
 	`,
 		command.VM.ID,
 		command.OperationID,
@@ -146,21 +263,24 @@ func (r *VMRepository) CreateIdempotently(
 	}
 
 	if tag.RowsAffected() != 1 {
-		return nil, fmt.Errorf("expected to update one operation, updated %d", tag.RowsAffected())
+		return nil, fmt.Errorf(
+			"expected to update one operation, updated %d",
+			tag.RowsAffected(),
+		)
 	}
 
 	// 5. Create the durable provisioning job.
 	// This is part of the same transaction as VM and operation creation.
 	_, err = tx.Exec(ctx, `
-    INSERT INTO jobs (
-        id,
-        tenant_id,
-        operation_id,
-        job_type,
-        status
-    )
-    VALUES ($1, $2, $3, 'CREATE_VM', 'PENDING')
-`,
+		INSERT INTO jobs (
+			id,
+			tenant_id,
+			operation_id,
+			job_type,
+			status
+		)
+		VALUES ($1, $2, $3, 'CREATE_VM', 'PENDING')
+	`,
 		command.JobID,
 		command.VM.TenantID,
 		command.OperationID,
@@ -175,7 +295,7 @@ func (r *VMRepository) CreateIdempotently(
 		UPDATE idempotency_keys
 		SET status = 'COMPLETED'
 		WHERE tenant_id = $1
-		  AND idempotency_key = $2
+			AND idempotency_key = $2
 	`,
 		command.VM.TenantID,
 		command.IdempotencyKey,
@@ -185,10 +305,13 @@ func (r *VMRepository) CreateIdempotently(
 	}
 
 	if tag.RowsAffected() != 1 {
-		return nil, fmt.Errorf("expected to complete one idempotency record, updated %d", tag.RowsAffected())
+		return nil, fmt.Errorf(
+			"expected to complete one idempotency record, updated %d",
+			tag.RowsAffected(),
+		)
 	}
 
-	// 7. All three records become visible together.
+	// 7. All records become visible together.
 	if err := tx.Commit(ctx); err != nil {
 		return r.resolveCommitOutcome(
 			command.VM.TenantID,
@@ -225,11 +348,11 @@ func (r *VMRepository) resolveCommitOutcome(
 	var existingFingerprint string
 
 	err := r.pool.QueryRow(ctx, `
-        SELECT request_fingerprint
-        FROM idempotency_keys
-        WHERE tenant_id = $1
-          AND idempotency_key = $2
-    `, tenantID, key).Scan(&existingFingerprint)
+		SELECT request_fingerprint
+		FROM idempotency_keys
+		WHERE tenant_id = $1
+			AND idempotency_key = $2
+	`, tenantID, key).Scan(&existingFingerprint)
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -290,16 +413,19 @@ func (r *VMRepository) loadExistingRequest(
 		SELECT request_fingerprint, operation_id
 		FROM idempotency_keys
 		WHERE tenant_id = $1
-		  AND idempotency_key = $2
+			AND idempotency_key = $2
 	`,
 		tenantID,
 		key,
 	).Scan(&existingFingerprint, &operationID)
 
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("idempotency record disappeared after conflict")
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf(
+				"idempotency record disappeared after conflict",
+			)
 		}
+
 		return nil, fmt.Errorf("load existing idempotency record: %w", err)
 	}
 
@@ -326,10 +452,10 @@ func (r *VMRepository) loadExistingRequest(
 			vm.updated_at
 		FROM operations o
 		JOIN virtual_machines vm
-		  ON vm.id = o.vm_id
-		 AND vm.tenant_id = o.tenant_id
+			ON vm.id = o.vm_id
+			AND vm.tenant_id = o.tenant_id
 		WHERE o.id = $1
-		  AND o.tenant_id = $2
+			AND o.tenant_id = $2
 	`,
 		operationID,
 		tenantID,
