@@ -10,11 +10,6 @@ import (
 	domainvm "github.com/soumyadeepSaha/aegisVM/internal/domain/vm"
 )
 
-type fakeProvisioningRepository struct {
-	machine *domainvm.VM
-	states  []domainvm.State
-}
-
 func (r *fakeProvisioningRepository) GetByOperation(
 	ctx context.Context,
 	tenantID string,
@@ -240,6 +235,36 @@ func TestCreateVMHandlerSuccessfullyProvisionsVM(t *testing.T) {
 		t.Fatalf("VM state = %s, want RUNNING", repo.machine.State)
 	}
 
+	// Verify runtime metadata was persisted.
+	runtimeKey := repo.machine.TenantID + ":" + repo.machine.ID
+
+	persistedRuntime, exists := repo.runtimeInstances[runtimeKey]
+	if !exists {
+		t.Fatal("expected runtime instance to be persisted")
+	}
+
+	if persistedRuntime.ID != "sim-"+repo.machine.ID {
+		t.Errorf(
+			"runtime ID = %s, want sim-%s",
+			persistedRuntime.ID,
+			repo.machine.ID,
+		)
+	}
+
+	if persistedRuntime.State != appruntime.RuntimeStateRunning {
+		t.Errorf(
+			"runtime state = %s, want RUNNING",
+			persistedRuntime.State,
+		)
+	}
+
+	if persistedRuntime.RuntimeType != appruntime.RuntimeTypeSimulator {
+		t.Errorf(
+			"runtime type = %s, want SIMULATOR",
+			persistedRuntime.RuntimeType,
+		)
+	}
+
 	expectedStates := []domainvm.State{
 		domainvm.StateScheduling,
 		domainvm.StateProvisioning,
@@ -309,6 +334,7 @@ func TestCreateVMHandlerAlreadyRunning(t *testing.T) {
 	repo := &fakeProvisioningRepository{
 		machine: newTestVM(t, domainvm.StateRunning),
 	}
+
 	runtime := &fakeRuntime{
 		instance: &appruntime.RuntimeInstance{
 			ID:          "sim-vm-test-123",
@@ -326,16 +352,68 @@ func TestCreateVMHandlerAlreadyRunning(t *testing.T) {
 		t.Fatalf("NewCreateVMHandler() error = %v", err)
 	}
 
+	// Handle should inspect the existing runtime and verify it is RUNNING.
 	if err := handler.Handle(context.Background(), newTestJob()); err != nil {
 		t.Fatalf("Handle() error = %v", err)
 	}
 
+	// The VM is already RUNNING, so no additional VM state transitions
+	// should be persisted.
 	if len(repo.states) != 0 {
 		t.Errorf("unexpected VM state updates: %v", repo.states)
 	}
 
+	// The existing runtime should be inspected exactly once.
 	if runtime.inspectCalls != 1 {
 		t.Errorf("Inspect() calls = %d, want 1", runtime.inspectCalls)
+	}
+
+	// Verify runtime metadata is persisted even when the VM is already RUNNING.
+	runtimeKey := repo.machine.TenantID + ":" + repo.machine.ID
+
+	persistedRuntime, exists := repo.runtimeInstances[runtimeKey]
+	if !exists {
+		t.Fatal("expected runtime instance to be persisted")
+	}
+
+	if persistedRuntime.ID != runtime.instance.ID {
+		t.Errorf(
+			"persisted runtime ID = %q, want %q",
+			persistedRuntime.ID,
+			runtime.instance.ID,
+		)
+	}
+
+	if persistedRuntime.VMID != repo.machine.ID {
+		t.Errorf(
+			"persisted runtime VMID = %q, want %q",
+			persistedRuntime.VMID,
+			repo.machine.ID,
+		)
+	}
+
+	if persistedRuntime.TenantID != repo.machine.TenantID {
+		t.Errorf(
+			"persisted runtime TenantID = %q, want %q",
+			persistedRuntime.TenantID,
+			repo.machine.TenantID,
+		)
+	}
+
+	if persistedRuntime.State != appruntime.RuntimeStateRunning {
+		t.Errorf(
+			"persisted runtime state = %q, want %q",
+			persistedRuntime.State,
+			appruntime.RuntimeStateRunning,
+		)
+	}
+
+	if persistedRuntime.RuntimeType != appruntime.RuntimeTypeSimulator {
+		t.Errorf(
+			"persisted runtime type = %q, want %q",
+			persistedRuntime.RuntimeType,
+			appruntime.RuntimeTypeSimulator,
+		)
 	}
 }
 
@@ -546,4 +624,142 @@ func TestCreateVMHandlerRejectsWrongTenant(t *testing.T) {
 	if !jobs.IsPermanent(err) {
 		t.Error("expected permanent error")
 	}
+}
+
+func TestCreateVMHandlerDoesNotMarkVMRunningWhenRuntimePersistenceFails(
+	t *testing.T,
+) {
+	persistenceErr := errors.New("database unavailable")
+
+	repo := &fakeProvisioningRepository{
+		machine:     newTestVM(t, domainvm.StateProvisioning),
+		upsertError: persistenceErr,
+	}
+
+	runtime := &fakeRuntime{}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	err = handler.Handle(context.Background(), newTestJob())
+
+	if !errors.Is(err, persistenceErr) {
+		t.Fatalf("Handle() error = %v, want %v", err, persistenceErr)
+	}
+
+	if repo.machine.State != domainvm.StateProvisioning {
+		t.Errorf(
+			"VM state = %s, want PROVISIONING",
+			repo.machine.State,
+		)
+	}
+
+	if len(repo.states) != 0 {
+		t.Errorf(
+			"unexpected VM state updates: %v",
+			repo.states,
+		)
+	}
+
+	if len(repo.runtimeInstances) != 0 {
+		t.Errorf(
+			"runtime instances persisted = %d, want 0",
+			len(repo.runtimeInstances),
+		)
+	}
+}
+
+func TestCreateVMHandlerRejectsRuntimeIdentityConflict(t *testing.T) {
+	machine := newTestVM(t, domainvm.StateProvisioning)
+
+	repo := &fakeProvisioningRepository{
+		machine: machine,
+		runtimeInstances: map[string]*appruntime.RuntimeInstance{
+			machine.TenantID + ":" + machine.ID: {
+				ID:          "different-runtime-id",
+				VMID:        machine.ID,
+				TenantID:    machine.TenantID,
+				RuntimeType: appruntime.RuntimeTypeSimulator,
+				State:       appruntime.RuntimeStateRunning,
+			},
+		},
+	}
+
+	runtime := &fakeRuntime{}
+
+	handler, err := NewCreateVMHandler(repo, runtime)
+	if err != nil {
+		t.Fatalf("NewCreateVMHandler() error = %v", err)
+	}
+
+	err = handler.Handle(context.Background(), newTestJob())
+
+	if !errors.Is(err, ErrRuntimeIdentityConflict) {
+		t.Fatalf(
+			"Handle() error = %v, want ErrRuntimeIdentityConflict",
+			err,
+		)
+	}
+
+	if !jobs.IsPermanent(err) {
+		t.Error("runtime identity conflict should be permanent")
+	}
+
+	if repo.machine.State != domainvm.StateProvisioning {
+		t.Errorf(
+			"VM state = %s, want PROVISIONING",
+			repo.machine.State,
+		)
+	}
+
+	if repo.runtimeInstances[machine.TenantID+":"+machine.ID].ID != "different-runtime-id" {
+		t.Error("existing runtime identity was unexpectedly overwritten")
+	}
+}
+
+type fakeProvisioningRepository struct {
+	machine          *domainvm.VM
+	states           []domainvm.State
+	runtimeInstances map[string]*appruntime.RuntimeInstance
+	upsertError      error
+}
+
+func (r *fakeProvisioningRepository) UpsertRuntimeInstance(
+	ctx context.Context,
+	instance *appruntime.RuntimeInstance,
+) error {
+	if instance == nil {
+		return errors.New("runtime instance cannot be nil")
+	}
+
+	// Simulate a database persistence failure.
+	if r.upsertError != nil {
+		return r.upsertError
+	}
+
+	if r.runtimeInstances == nil {
+		r.runtimeInstances = make(
+			map[string]*appruntime.RuntimeInstance,
+		)
+	}
+
+	key := instance.TenantID + ":" + instance.VMID
+
+	existing := r.runtimeInstances[key]
+
+	// A VM must not silently switch runtime identities.
+	if existing != nil {
+		if existing.ID != instance.ID ||
+			existing.RuntimeType != instance.RuntimeType {
+			return ErrRuntimeIdentityConflict
+		}
+	}
+
+	// Store a copy to avoid sharing mutable pointers.
+	instanceCopy := *instance
+	r.runtimeInstances[key] = &instanceCopy
+
+	return nil
 }

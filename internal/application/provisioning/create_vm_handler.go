@@ -194,6 +194,27 @@ func (h *CreateVMHandler) ensureRuntimeRunning(
 		return errors.New("runtime Inspect returned a nil instance")
 	}
 
+	// Verify that Inspect returned the same runtime identity
+	// that Create originally established.
+	if observed.ID != instance.ID ||
+		observed.VMID != machine.ID ||
+		observed.TenantID != machine.TenantID ||
+		observed.RuntimeType != instance.RuntimeType {
+		return jobs.Permanent(
+			fmt.Errorf("runtime identity mismatch for VM %s", machine.ID),
+		)
+	}
+
+	// Persist the actual observed runtime state before changing
+	// the VM's desired lifecycle state to RUNNING.
+	if err := h.repo.UpsertRuntimeInstance(ctx, observed); err != nil {
+		if errors.Is(err, ErrRuntimeIdentityConflict) {
+			return jobs.Permanent(err)
+		}
+
+		return fmt.Errorf("persist runtime instance: %w", err)
+	}
+
 	if observed.State != appruntime.RuntimeStateRunning {
 		return jobs.Permanent(
 			fmt.Errorf(

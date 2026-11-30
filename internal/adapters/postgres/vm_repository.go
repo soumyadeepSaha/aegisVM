@@ -4,15 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
-
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-
 	applicationprovisioning "github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
+	appruntime "github.com/soumyadeepSaha/aegisVM/internal/application/runtime"
 	applicationvm "github.com/soumyadeepSaha/aegisVM/internal/application/vm"
 	"github.com/soumyadeepSaha/aegisVM/internal/domain/idempotency"
 	domainvm "github.com/soumyadeepSaha/aegisVM/internal/domain/vm"
+	"time"
 )
 
 // VMRepository implements the application VM repository
@@ -142,6 +142,94 @@ func (r *VMRepository) UpdateState(
 
 	if tag.RowsAffected() != 1 {
 		return applicationprovisioning.ErrConcurrentVMUpdate
+	}
+
+	return nil
+}
+
+// UpsertRuntimeInstance persists a runtime's identity and latest observed state.
+// Repeated observations update the existing record instead of creating duplicates.
+func (r *VMRepository) UpsertRuntimeInstance(
+	ctx context.Context,
+	instance *appruntime.RuntimeInstance,
+) error {
+	if instance == nil {
+		return fmt.Errorf("runtime instance cannot be nil")
+	}
+
+	if instance.ID == "" ||
+		instance.VMID == "" ||
+		instance.TenantID == "" {
+		return fmt.Errorf("runtime ID, VM ID and tenant ID are required")
+	}
+
+	if instance.RuntimeType != appruntime.RuntimeTypeSimulator &&
+		instance.RuntimeType != appruntime.RuntimeTypeFirecracker {
+		return fmt.Errorf("invalid runtime type: %s", instance.RuntimeType)
+	}
+
+	switch instance.State {
+	case appruntime.RuntimeStateCreated,
+		appruntime.RuntimeStateRunning,
+		appruntime.RuntimeStateStopped,
+		appruntime.RuntimeStateTerminated,
+		appruntime.RuntimeStateFailed:
+		// Valid runtime state.
+	default:
+		return fmt.Errorf("invalid runtime state: %s", instance.State)
+	}
+
+	tag, err := r.pool.Exec(ctx, `
+		INSERT INTO runtime_instances (
+			id,
+			tenant_id,
+			vm_id,
+			runtime_id,
+			runtime_type,
+			state,
+			last_seen_at,
+			created_at,
+			updated_at
+		)
+		VALUES (
+			gen_random_uuid()::text,
+			$1,
+			$2,
+			$3,
+			$4,
+			$5,
+			NOW(),
+			NOW(),
+			NOW()
+		)
+		ON CONFLICT (tenant_id, vm_id)
+		DO UPDATE SET
+			state = EXCLUDED.state,
+			last_seen_at = NOW(),
+			updated_at = NOW()
+		WHERE runtime_instances.runtime_id = EXCLUDED.runtime_id
+			AND runtime_instances.runtime_type = EXCLUDED.runtime_type
+	`,
+		instance.TenantID,
+		instance.VMID,
+		instance.ID,
+		instance.RuntimeType,
+		instance.State,
+	)
+	if err != nil {
+		var pgErr *pgconn.PgError
+
+		if errors.As(err, &pgErr) &&
+			pgErr.Code == "23505" &&
+			pgErr.ConstraintName == "runtime_instances_runtime_id_unique" {
+			return applicationprovisioning.ErrRuntimeIdentityConflict
+		}
+
+		return fmt.Errorf("upsert runtime instance: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return applicationprovisioning.ErrRuntimeIdentityConflict
 	}
 
 	return nil

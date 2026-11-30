@@ -77,12 +77,14 @@ func setupVMIntegrationTest(
 
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.Background(),
+			5*time.Second,
 		)
 		defer cleanupCancel()
 
 		// Jobs reference operations, so jobs must be deleted first.
-		_, err := pool.Exec(cleanupCtx,
+		_, err := pool.Exec(
+			cleanupCtx,
 			`DELETE FROM jobs WHERE tenant_id = $1`,
 			tenantID,
 		)
@@ -90,7 +92,9 @@ func setupVMIntegrationTest(
 			t.Errorf("clean up jobs: %v", err)
 		}
 
-		_, err = pool.Exec(cleanupCtx,
+		// Idempotency records reference operations.
+		_, err = pool.Exec(
+			cleanupCtx,
 			`DELETE FROM idempotency_keys WHERE tenant_id = $1`,
 			tenantID,
 		)
@@ -99,7 +103,8 @@ func setupVMIntegrationTest(
 		}
 
 		// Operations reference VMs, so delete operations before VMs.
-		_, err = pool.Exec(cleanupCtx,
+		_, err = pool.Exec(
+			cleanupCtx,
 			`DELETE FROM operations WHERE tenant_id = $1`,
 			tenantID,
 		)
@@ -107,7 +112,19 @@ func setupVMIntegrationTest(
 			t.Errorf("clean up operations: %v", err)
 		}
 
-		_, err = pool.Exec(cleanupCtx,
+		// Runtime instances reference VMs, so delete them before VMs.
+		_, err = pool.Exec(
+			cleanupCtx,
+			`DELETE FROM runtime_instances WHERE tenant_id = $1`,
+			tenantID,
+		)
+		if err != nil {
+			t.Errorf("clean up runtime instances: %v", err)
+		}
+
+		// Now VMs can safely be deleted.
+		_, err = pool.Exec(
+			cleanupCtx,
 			`DELETE FROM virtual_machines WHERE tenant_id = $1`,
 			tenantID,
 		)
@@ -115,7 +132,9 @@ func setupVMIntegrationTest(
 			t.Errorf("clean up VMs: %v", err)
 		}
 
-		_, err = pool.Exec(cleanupCtx,
+		// Delete the tenant after all dependent records are removed.
+		_, err = pool.Exec(
+			cleanupCtx,
 			`DELETE FROM tenants WHERE id = $1`,
 			tenantID,
 		)
