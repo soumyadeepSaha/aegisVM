@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,6 +16,12 @@ import (
 	"github.com/soumyadeepSaha/aegisVM/internal/adapters/runtime/simulator"
 	"github.com/soumyadeepSaha/aegisVM/internal/application/jobs"
 	"github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
+	"github.com/soumyadeepSaha/aegisVM/internal/application/reconciliation"
+)
+
+const (
+	reconciliationInterval  = 30 * time.Second
+	reconciliationBatchSize = 100
 )
 
 func envOrDefault(key, fallback string) string {
@@ -81,7 +87,17 @@ func run() error {
 		return fmt.Errorf("initialize VM provisioning handler: %w", err)
 	}
 
-	// 6. Generate a worker identity.
+	// 6. Initialize the reconciliation service.
+	reconciliationService, err := reconciliation.NewService(
+		vmRepository,
+		runtimeAdapter,
+		reconciliationBatchSize,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize reconciliation service: %w", err)
+	}
+
+	// 7. Generate a worker identity.
 	hostname, err := os.Hostname()
 	if err != nil {
 		return fmt.Errorf("get hostname: %w", err)
@@ -98,7 +114,7 @@ func run() error {
 		defaultWorkerID,
 	)
 
-	// 7. Configure the job processor.
+	// 8. Configure the job processor.
 	processorConfig := jobs.ProcessorConfig{
 		WorkerID:          workerID,
 		LeaseDuration:     30 * time.Second,
@@ -119,7 +135,7 @@ func run() error {
 
 	log.Printf("AegisVM worker started: %s", workerID)
 
-	// 8. Handle graceful shutdown.
+	// 9. Handle graceful shutdown.
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
 		os.Interrupt,
@@ -127,7 +143,22 @@ func run() error {
 	)
 	defer stop()
 
-	// 9. Continuously poll and process jobs.
+	// 10. Start reconciliation independently.
+	var reconciliationWG sync.WaitGroup
+
+	reconciliationWG.Add(1)
+
+	go func() {
+		defer reconciliationWG.Done()
+
+		runReconciliation(
+			ctx,
+			reconciliationService,
+			reconciliationInterval,
+		)
+	}()
+
+	// 11. Continuously poll and process jobs.
 	for {
 		if ctx.Err() != nil {
 			break
@@ -150,7 +181,6 @@ func run() error {
 		}
 
 		if !processed {
-			// No available job. Avoid continuously querying PostgreSQL.
 			if !waitForPoll(ctx, processorConfig.PollInterval) {
 				break
 			}
@@ -158,12 +188,134 @@ func run() error {
 			continue
 		}
 
-		// A job was processed successfully.
 		log.Println("Job processed successfully")
 	}
 
+	// 12. Wait for reconciliation to finish before closing PostgreSQL.
 	log.Println("AegisVM worker shutting down")
+
+	reconciliationWG.Wait()
+
+	log.Println("Reconciliation scheduler stopped")
+
 	return nil
+}
+
+// runReconciliation periodically scans VMs independently
+// of the job processor.
+//
+// Reconciliation errors are logged but never terminate job processing.
+func runReconciliation(
+	ctx context.Context,
+	service *reconciliation.Service,
+	interval time.Duration,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	log.Printf(
+		"Reconciliation scheduler started: interval=%s",
+		interval,
+	)
+
+	// Run once immediately when the worker starts.
+	reconcileOnce(ctx, service)
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Reconciliation scheduler shutting down")
+			return
+
+		case <-ticker.C:
+			reconcileOnce(ctx, service)
+		}
+	}
+}
+
+// reconcileOnce executes one complete reconciliation scan.
+
+// reconcileOnce executes one complete reconciliation scan.
+func reconcileOnce(
+	ctx context.Context,
+	service *reconciliation.Service,
+) {
+	results, err := service.Reconcile(ctx)
+
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+
+		log.Printf("Reconciliation scan failed: %v", err)
+		return
+	}
+
+	var (
+		healthy              int
+		driftDetected        int
+		runtimeMissing       int
+		inspectionErrors     int
+		transitionIncomplete int
+	)
+
+	for _, result := range results {
+		switch result.Status {
+		case reconciliation.StatusHealthy:
+			healthy++
+
+		case reconciliation.StatusDriftDetected:
+			driftDetected++
+
+			log.Printf(
+				"RECONCILIATION DRIFT: VM=%s desired=%s observed=%s details=%s",
+				result.VMID,
+				result.DesiredState,
+				result.ObservedState,
+				result.Details,
+			)
+
+		case reconciliation.StatusRuntimeMissing:
+			runtimeMissing++
+
+			log.Printf(
+				"RUNTIME MISSING: VM=%s desired=%s details=%s",
+				result.VMID,
+				result.DesiredState,
+				result.Details,
+			)
+
+		case reconciliation.StatusInspectionError:
+			inspectionErrors++
+
+			log.Printf(
+				"RUNTIME INSPECTION ERROR: VM=%s error=%v",
+				result.VMID,
+				result.Err,
+			)
+
+		case reconciliation.StatusTransitionIncomplete:
+			transitionIncomplete++
+
+			log.Printf(
+				"INCOMPLETE VM TRANSITION: VM=%s desired=%s observed=%s details=%s",
+				result.VMID,
+				result.DesiredState,
+				result.ObservedState,
+				result.Details,
+			)
+		}
+	}
+
+	log.Printf(
+		"Reconciliation scan completed: total=%d healthy=%d drift=%d missing=%d inspection_errors=%d transition_incomplete=%d",
+		len(results),
+		healthy,
+		driftDetected,
+		runtimeMissing,
+		inspectionErrors,
+		transitionIncomplete,
+	)
 }
 
 // waitForPoll waits for the next polling cycle or shutdown signal.

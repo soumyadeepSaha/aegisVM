@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	applicationprovisioning "github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
+	applicationreconciliation "github.com/soumyadeepSaha/aegisVM/internal/application/reconciliation"
 	appruntime "github.com/soumyadeepSaha/aegisVM/internal/application/runtime"
 	applicationvm "github.com/soumyadeepSaha/aegisVM/internal/application/vm"
 	"github.com/soumyadeepSaha/aegisVM/internal/domain/idempotency"
 	domainvm "github.com/soumyadeepSaha/aegisVM/internal/domain/vm"
-	"time"
 )
 
 // VMRepository implements the application VM repository
@@ -28,10 +32,11 @@ func NewVMRepository(pool *pgxpool.Pool) *VMRepository {
 	}
 }
 
-// Compile-time checks: VMRepository must implement both application contracts.
+// Compile-time checks: VMRepository must implement all application contracts.
 var (
-	_ applicationvm.Repository           = (*VMRepository)(nil)
-	_ applicationprovisioning.Repository = (*VMRepository)(nil)
+	_ applicationvm.Repository             = (*VMRepository)(nil)
+	_ applicationprovisioning.Repository   = (*VMRepository)(nil)
+	_ applicationreconciliation.Repository = (*VMRepository)(nil)
 )
 
 // GetByOperation loads the VM associated with a tenant-scoped operation.
@@ -216,6 +221,7 @@ func (r *VMRepository) UpsertRuntimeInstance(
 		instance.RuntimeType,
 		instance.State,
 	)
+
 	if err != nil {
 		var pgErr *pgconn.PgError
 
@@ -233,6 +239,136 @@ func (r *VMRepository) UpsertRuntimeInstance(
 	}
 
 	return nil
+}
+
+// ListCandidates returns VMs that do not currently have pending or running
+// operations. It uses keyset pagination to avoid expensive OFFSET scans.
+//
+// The query is read-only. It does not modify VM state or runtime metadata.
+func (r *VMRepository) ListCandidates(
+	ctx context.Context,
+	afterVMID string,
+	limit int,
+) ([]applicationreconciliation.Candidate, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("limit must be greater than zero")
+	}
+
+	rows, err := r.pool.Query(ctx, `
+		SELECT
+			vm.id,
+			vm.tenant_id,
+			vm.cpu,
+			vm.memory_mb,
+			vm.state,
+			vm.version,
+			vm.created_at,
+			vm.updated_at,
+
+			ri.runtime_id,
+			ri.runtime_type,
+			ri.state,
+			ri.created_at,
+			ri.updated_at,
+			ri.last_seen_at
+
+		FROM virtual_machines vm
+
+		LEFT JOIN runtime_instances ri
+			ON ri.tenant_id = vm.tenant_id
+			AND ri.vm_id = vm.id
+
+		WHERE vm.id > $1
+
+			AND NOT EXISTS (
+				SELECT 1
+				FROM operations o
+				WHERE o.tenant_id = vm.tenant_id
+					AND o.vm_id = vm.id
+					AND o.status IN ('PENDING', 'RUNNING')
+			)
+
+		ORDER BY vm.id ASC
+		LIMIT $2
+	`,
+		afterVMID,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list reconciliation candidates: %w", err)
+	}
+	defer rows.Close()
+
+	candidates := make([]applicationreconciliation.Candidate, 0, limit)
+
+	for rows.Next() {
+		var (
+			machine domainvm.VM
+			vmState string
+
+			runtimeID        pgtype.Text
+			runtimeType      pgtype.Text
+			runtimeState     pgtype.Text
+			runtimeCreatedAt pgtype.Timestamptz
+			runtimeUpdatedAt pgtype.Timestamptz
+			runtimeLastSeen  pgtype.Timestamptz
+		)
+
+		err := rows.Scan(
+			&machine.ID,
+			&machine.TenantID,
+			&machine.CPU,
+			&machine.MemoryMB,
+			&vmState,
+			&machine.Version,
+			&machine.CreatedAt,
+			&machine.UpdatedAt,
+			&runtimeID,
+			&runtimeType,
+			&runtimeState,
+			&runtimeCreatedAt,
+			&runtimeUpdatedAt,
+			&runtimeLastSeen,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("scan reconciliation candidate: %w", err)
+		}
+
+		machine.State = domainvm.State(vmState)
+
+		candidate := applicationreconciliation.Candidate{
+			VM: &machine,
+		}
+
+		// LEFT JOIN returns NULL runtime columns when no runtime
+		// metadata has been persisted for this VM.
+		if runtimeID.Valid {
+			candidate.Runtime = &appruntime.RuntimeInstance{
+				ID:          runtimeID.String,
+				VMID:        machine.ID,
+				TenantID:    machine.TenantID,
+				CPU:         machine.CPU,
+				MemoryMB:    machine.MemoryMB,
+				RuntimeType: appruntime.RuntimeType(runtimeType.String),
+				State:       appruntime.RuntimeState(runtimeState.String),
+				CreatedAt:   runtimeCreatedAt.Time,
+				UpdatedAt:   runtimeUpdatedAt.Time,
+			}
+		}
+
+		if runtimeLastSeen.Valid {
+			lastSeen := runtimeLastSeen.Time
+			candidate.RuntimeLastSeenAt = &lastSeen
+		}
+
+		candidates = append(candidates, candidate)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reconciliation candidates: %w", err)
+	}
+
+	return candidates, nil
 }
 
 // CreateIdempotently atomically creates a VM, its operation,
