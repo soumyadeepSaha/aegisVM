@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-
+	applicationlifecycle "github.com/soumyadeepSaha/aegisVM/internal/application/lifecycle"
 	applicationprovisioning "github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
 	applicationreconciliation "github.com/soumyadeepSaha/aegisVM/internal/application/reconciliation"
 	appruntime "github.com/soumyadeepSaha/aegisVM/internal/application/runtime"
@@ -37,6 +37,7 @@ var (
 	_ applicationvm.Repository             = (*VMRepository)(nil)
 	_ applicationprovisioning.Repository   = (*VMRepository)(nil)
 	_ applicationreconciliation.Repository = (*VMRepository)(nil)
+	_ applicationlifecycle.Repository      = (*VMRepository)(nil)
 )
 
 // GetByOperation loads the VM associated with a tenant-scoped operation.
@@ -70,7 +71,12 @@ func (r *VMRepository) GetByOperation(
 			AND vm.tenant_id = o.tenant_id
 		WHERE o.id = $1
 			AND o.tenant_id = $2
-			AND o.operation_type = 'CREATE_VM'
+			AND o.operation_type IN (
+    'CREATE_VM',
+    'START_VM',
+    'STOP_VM',
+    'TERMINATE_VM'
+)
 	`,
 		operationID,
 		tenantID,
@@ -152,8 +158,207 @@ func (r *VMRepository) UpdateState(
 	return nil
 }
 
+// UpdateStateAndOpenUsageSession atomically transitions a VM to RUNNING
+// and creates its corresponding usage session.
+func (r *VMRepository) UpdateStateAndOpenUsageSession(
+	ctx context.Context,
+	machine *domainvm.VM,
+	expectedVersion int64,
+	operationID string,
+) error {
+	if machine == nil {
+		return fmt.Errorf("VM cannot be nil")
+	}
+
+	if machine.ID == "" || machine.TenantID == "" {
+		return fmt.Errorf("VM ID and tenant ID are required")
+	}
+
+	if operationID == "" {
+		return fmt.Errorf("operation ID is required")
+	}
+
+	if expectedVersion <= 0 || machine.Version != expectedVersion+1 {
+		return fmt.Errorf("invalid VM version transition")
+	}
+
+	if machine.State != domainvm.StateRunning {
+		return fmt.Errorf("usage session can only open for a RUNNING VM")
+	}
+
+	if machine.CPU <= 0 || machine.MemoryMB <= 0 {
+		return fmt.Errorf("VM CPU and memory must be positive")
+	}
+
+	if machine.UpdatedAt.IsZero() {
+		return fmt.Errorf("VM updated timestamp is required")
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin VM running transaction: %w", err)
+	}
+
+	defer func() {
+		_ = tx.Rollback(context.Background())
+	}()
+
+	// 1. Transition the VM using optimistic locking.
+	tag, err := tx.Exec(ctx, `
+		UPDATE virtual_machines
+		SET state = $1,
+			version = $2,
+			updated_at = $3
+		WHERE id = $4
+			AND tenant_id = $5
+			AND version = $6
+			AND state = 'PROVISIONING'
+	`,
+		machine.State,
+		machine.Version,
+		machine.UpdatedAt,
+		machine.ID,
+		machine.TenantID,
+		expectedVersion,
+	)
+	if err != nil {
+		return fmt.Errorf("update VM state to RUNNING: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return applicationprovisioning.ErrConcurrentVMUpdate
+	}
+
+	// 2. Create the usage session only if the opening operation
+	// belongs to this exact VM and is a valid start operation.
+	tag, err = tx.Exec(ctx, `
+		INSERT INTO usage_sessions (
+			tenant_id,
+			vm_id,
+			opened_by_operation_id,
+			cpu,
+			memory_mb
+		)
+		SELECT
+			$1,
+			$2,
+			o.id,
+			$3,
+			$4
+		FROM operations o
+		WHERE o.id = $5
+			AND o.tenant_id = $1
+			AND o.vm_id = $2
+			AND o.operation_type IN ('CREATE_VM', 'START_VM')
+	`,
+		machine.TenantID,
+		machine.ID,
+		machine.CPU,
+		machine.MemoryMB,
+		operationID,
+	)
+	if err != nil {
+		return fmt.Errorf("insert usage session: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf(
+			"opening operation %s does not belong to VM %s",
+			operationID,
+			machine.ID,
+		)
+	}
+
+	// 3. Both changes become visible together.
+	if err := tx.Commit(ctx); err != nil {
+		return r.resolveUsageSessionCommitOutcome(
+			machine,
+			expectedVersion,
+			operationID,
+			err,
+		)
+	}
+
+	return nil
+}
+
+// resolveUsageSessionCommitOutcome checks whether PostgreSQL committed
+// both the VM transition and its usage session despite a commit error.
+func (r *VMRepository) resolveUsageSessionCommitOutcome(
+	machine *domainvm.VM,
+	expectedVersion int64,
+	operationID string,
+	commitErr error,
+) error {
+	// The original request context may have expired.
+	// Use a fresh, bounded context for recovery.
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		2*time.Second,
+	)
+	defer cancel()
+
+	var (
+		state    string
+		version  int64
+		cpu      int
+		memoryMB int64
+	)
+
+	err := r.pool.QueryRow(ctx, `
+		SELECT
+			vm.state,
+			vm.version,
+			us.cpu,
+			us.memory_mb
+		FROM virtual_machines vm
+		INNER JOIN usage_sessions us
+			ON us.tenant_id = vm.tenant_id
+			AND us.vm_id = vm.id
+		WHERE vm.tenant_id = $1
+			AND vm.id = $2
+			AND us.opened_by_operation_id = $3
+	`,
+		machine.TenantID,
+		machine.ID,
+		operationID,
+	).Scan(
+		&state,
+		&version,
+		&cpu,
+		&memoryMB,
+	)
+
+	if err != nil {
+		return fmt.Errorf(
+			"%w: commit error: %v; recovery lookup failed: %v",
+			applicationprovisioning.ErrUsageSessionCommitOutcomeUnknown,
+			commitErr,
+			err,
+		)
+	}
+
+	// Both the VM transition and the exact usage session
+	// must match the intended transaction.
+	if state != string(domainvm.StateRunning) ||
+		version != machine.Version ||
+		version != expectedVersion+1 ||
+		cpu != machine.CPU ||
+		memoryMB != int64(machine.MemoryMB) {
+		return fmt.Errorf(
+			"%w: commit error: %v; recovered database state does not match expected VM and usage session",
+			applicationprovisioning.ErrUsageSessionCommitOutcomeUnknown,
+			commitErr,
+		)
+	}
+
+	// Both records match: PostgreSQL committed successfully.
+	return nil
+}
+
 // UpsertRuntimeInstance persists a runtime's identity and latest observed state.
 // Repeated observations update the existing record instead of creating duplicates.
+// Runtime timestamps are preserved so retries do not change the actual stop time.
 func (r *VMRepository) UpsertRuntimeInstance(
 	ctx context.Context,
 	instance *appruntime.RuntimeInstance,
@@ -166,6 +371,10 @@ func (r *VMRepository) UpsertRuntimeInstance(
 		instance.VMID == "" ||
 		instance.TenantID == "" {
 		return fmt.Errorf("runtime ID, VM ID and tenant ID are required")
+	}
+
+	if instance.CreatedAt.IsZero() || instance.UpdatedAt.IsZero() {
+		return fmt.Errorf("runtime creation and update timestamps are required")
 	}
 
 	if instance.RuntimeType != appruntime.RuntimeTypeSimulator &&
@@ -203,15 +412,15 @@ func (r *VMRepository) UpsertRuntimeInstance(
 			$3,
 			$4,
 			$5,
-			NOW(),
-			NOW(),
-			NOW()
+			$6,
+			$7,
+			$6
 		)
 		ON CONFLICT (tenant_id, vm_id)
 		DO UPDATE SET
 			state = EXCLUDED.state,
-			last_seen_at = NOW(),
-			updated_at = NOW()
+			last_seen_at = EXCLUDED.last_seen_at,
+			updated_at = EXCLUDED.updated_at
 		WHERE runtime_instances.runtime_id = EXCLUDED.runtime_id
 			AND runtime_instances.runtime_type = EXCLUDED.runtime_type
 	`,
@@ -220,6 +429,8 @@ func (r *VMRepository) UpsertRuntimeInstance(
 		instance.ID,
 		instance.RuntimeType,
 		instance.State,
+		instance.UpdatedAt.UTC(),
+		instance.CreatedAt.UTC(),
 	)
 
 	if err != nil {
@@ -705,4 +916,291 @@ func (r *VMRepository) loadExistingRequest(
 		OperationID: operationID,
 		Replayed:    true,
 	}, nil
+}
+
+func (r *VMRepository) RequestStop(
+	ctx context.Context,
+	command applicationvm.StopVMCommand,
+) error {
+	if command.TenantID == "" ||
+		command.VMID == "" ||
+		command.OperationID == "" ||
+		command.JobID == "" {
+		return fmt.Errorf("tenant ID, VM ID, operation ID and job ID are required")
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin VM stop transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(context.Background())
+	}()
+
+	// Lock the tenant-scoped VM to serialize concurrent stop requests.
+	var (
+		state   string
+		version int64
+	)
+
+	err = tx.QueryRow(ctx, `
+		SELECT state, version
+		FROM virtual_machines
+		WHERE tenant_id = $1
+		  AND id = $2
+		FOR UPDATE
+	`, command.TenantID, command.VMID).Scan(&state, &version)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("VM not found")
+	}
+	if err != nil {
+		return fmt.Errorf("load VM for stop: %w", err)
+	}
+
+	if state != string(domainvm.StateRunning) {
+		return fmt.Errorf("VM must be RUNNING to request stop; current state: %s", state)
+	}
+
+	// Persist RUNNING -> STOPPING.
+	tag, err := tx.Exec(ctx, `
+		UPDATE virtual_machines
+		SET state = 'STOPPING',
+		    version = version + 1,
+		    updated_at = NOW()
+		WHERE tenant_id = $1
+		  AND id = $2
+		  AND state = 'RUNNING'
+		  AND version = $3
+	`, command.TenantID, command.VMID, version)
+
+	if err != nil {
+		return fmt.Errorf("transition VM to STOPPING: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("VM was concurrently modified")
+	}
+
+	// Create the operation.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO operations (
+			id,
+			tenant_id,
+			vm_id,
+			operation_type,
+			status
+		)
+		VALUES ($1, $2, $3, 'STOP_VM', 'PENDING')
+	`,
+		command.OperationID,
+		command.TenantID,
+		command.VMID,
+	)
+	if err != nil {
+		return fmt.Errorf("insert stop operation: %w", err)
+	}
+
+	// Create the durable stop job.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO jobs (
+			id,
+			tenant_id,
+			operation_id,
+			job_type,
+			status
+		)
+		VALUES ($1, $2, $3, 'STOP_VM', 'PENDING')
+	`,
+		command.JobID,
+		command.TenantID,
+		command.OperationID,
+	)
+	if err != nil {
+		return fmt.Errorf("insert stop job: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit VM stop request: %w", err)
+	}
+
+	return nil
+}
+
+func (r *VMRepository) UpdateStateAndCloseUsageSession(
+	ctx context.Context,
+	machine *domainvm.VM,
+	expectedVersion int64,
+	operationID string,
+	endedAt time.Time,
+) error {
+	if machine == nil {
+		return fmt.Errorf("VM cannot be nil")
+	}
+
+	if machine.ID == "" || machine.TenantID == "" || operationID == "" {
+		return fmt.Errorf("VM identity and operation ID are required")
+	}
+
+	if expectedVersion <= 0 || machine.Version != expectedVersion+1 {
+		return fmt.Errorf("invalid VM version transition")
+	}
+
+	if machine.State != domainvm.StateStopped {
+		return fmt.Errorf("usage session can only close for a STOPPED VM")
+	}
+
+	if endedAt.IsZero() {
+		return fmt.Errorf("usage session end timestamp is required")
+	}
+
+	endedAt = endedAt.UTC().Truncate(time.Microsecond)
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin VM stop transaction: %w", err)
+	}
+
+	defer func() {
+		_ = tx.Rollback(context.Background())
+	}()
+
+	// 1. Transition STOPPING -> STOPPED using optimistic locking.
+	tag, err := tx.Exec(ctx, `
+		UPDATE virtual_machines
+		SET state = 'STOPPED',
+		    version = $1,
+		    updated_at = $2
+		WHERE id = $3
+		  AND tenant_id = $4
+		  AND state = 'STOPPING'
+		  AND version = $5
+	`,
+		machine.Version,
+		machine.UpdatedAt,
+		machine.ID,
+		machine.TenantID,
+		expectedVersion,
+	)
+	if err != nil {
+		return fmt.Errorf("update VM state to STOPPED: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return applicationprovisioning.ErrConcurrentVMUpdate
+	}
+
+	// 2. Close exactly one open usage session using the STOP_VM operation.
+	tag, err = tx.Exec(ctx, `
+		UPDATE usage_sessions
+		SET ended_at = $1,
+		    closed_by_operation_id = $2
+		WHERE tenant_id = $3
+		  AND vm_id = $4
+		  AND ended_at IS NULL
+		  AND EXISTS (
+		      SELECT 1
+		      FROM operations o
+		      WHERE o.id = $2
+		        AND o.tenant_id = $3
+		        AND o.vm_id = $4
+		        AND o.operation_type = 'STOP_VM'
+		  )
+	`,
+		endedAt,
+		operationID,
+		machine.TenantID,
+		machine.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("close VM usage session: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf(
+			"expected one open usage session for VM %s, updated %d",
+			machine.ID,
+			tag.RowsAffected(),
+		)
+	}
+
+	// 3. Commit both changes together.
+	if err := tx.Commit(ctx); err != nil {
+		return r.resolveStopCommitOutcome(
+			machine,
+			expectedVersion,
+			operationID,
+			endedAt,
+			err,
+		)
+	}
+
+	return nil
+}
+
+func (r *VMRepository) resolveStopCommitOutcome(
+	machine *domainvm.VM,
+	expectedVersion int64,
+	operationID string,
+	endedAt time.Time,
+	commitErr error,
+) error {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		2*time.Second,
+	)
+	defer cancel()
+
+	var (
+		state             string
+		version           int64
+		sessionEndedAt    time.Time
+		closedByOperation string
+	)
+
+	err := r.pool.QueryRow(ctx, `
+		SELECT
+			vm.state,
+			vm.version,
+			us.ended_at,
+			us.closed_by_operation_id
+		FROM virtual_machines vm
+		INNER JOIN usage_sessions us
+			ON us.tenant_id = vm.tenant_id
+			AND us.vm_id = vm.id
+		WHERE vm.tenant_id = $1
+		  AND vm.id = $2
+		  AND us.closed_by_operation_id = $3
+	`,
+		machine.TenantID,
+		machine.ID,
+		operationID,
+	).Scan(
+		&state,
+		&version,
+		&sessionEndedAt,
+		&closedByOperation,
+	)
+
+	if err != nil {
+		return fmt.Errorf(
+			"%w: commit error: %v; recovery lookup failed: %v",
+			applicationlifecycle.ErrStopCommitOutcomeUnknown,
+			commitErr,
+			err,
+		)
+	}
+
+	if state != string(domainvm.StateStopped) ||
+		version != machine.Version ||
+		version != expectedVersion+1 ||
+		closedByOperation != operationID ||
+		!sessionEndedAt.Equal(endedAt) {
+		return fmt.Errorf(
+			"%w: commit error: %v; recovered state does not match expected stop transaction",
+			applicationlifecycle.ErrStopCommitOutcomeUnknown,
+			commitErr,
+		)
+	}
+
+	return nil
 }

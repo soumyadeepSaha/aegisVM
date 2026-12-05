@@ -4,6 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/soumyadeepSaha/aegisVM/internal/adapters/postgres"
+	"github.com/soumyadeepSaha/aegisVM/internal/adapters/runtime/simulator"
+	applicationbilling "github.com/soumyadeepSaha/aegisVM/internal/application/billing"
+	"github.com/soumyadeepSaha/aegisVM/internal/application/jobs"
+	applicationlifecycle "github.com/soumyadeepSaha/aegisVM/internal/application/lifecycle"
+	"github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
+	"github.com/soumyadeepSaha/aegisVM/internal/application/reconciliation"
 	"log"
 	"net/url"
 	"os"
@@ -11,17 +18,14 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/soumyadeepSaha/aegisVM/internal/adapters/postgres"
-	"github.com/soumyadeepSaha/aegisVM/internal/adapters/runtime/simulator"
-	"github.com/soumyadeepSaha/aegisVM/internal/application/jobs"
-	"github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
-	"github.com/soumyadeepSaha/aegisVM/internal/application/reconciliation"
 )
 
 const (
 	reconciliationInterval  = 30 * time.Second
 	reconciliationBatchSize = 100
+
+	billingInterval  = 1 * time.Minute
+	billingBatchSize = 100
 )
 
 func envOrDefault(key, fallback string) string {
@@ -75,6 +79,7 @@ func run() error {
 	// 4. Initialize application dependencies.
 	jobRepository := postgres.NewJobRepository(pool)
 	vmRepository := postgres.NewVMRepository(pool)
+	billingRepository := postgres.NewBillingRepository(pool)
 
 	runtimeAdapter := simulator.New()
 
@@ -87,6 +92,22 @@ func run() error {
 		return fmt.Errorf("initialize VM provisioning handler: %w", err)
 	}
 
+	stopVMHandler, err := applicationlifecycle.NewStopVMHandler(
+		vmRepository,
+		runtimeAdapter,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize VM stop handler: %w", err)
+	}
+
+	dispatcher, err := jobs.NewDispatcher(map[jobs.JobType]jobs.Handler{
+		jobs.JobTypeCreateVM: createVMHandler,
+		jobs.JobTypeStopVM:   stopVMHandler,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize job dispatcher: %w", err)
+	}
+
 	// 6. Initialize the reconciliation service.
 	reconciliationService, err := reconciliation.NewService(
 		vmRepository,
@@ -97,7 +118,16 @@ func run() error {
 		return fmt.Errorf("initialize reconciliation service: %w", err)
 	}
 
-	// 7. Generate a worker identity.
+	// 7. Initialize the billing service.
+	billingService, err := applicationbilling.NewService(
+		billingRepository,
+		billingBatchSize,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize billing service: %w", err)
+	}
+
+	// 8. Generate a worker identity.
 	hostname, err := os.Hostname()
 	if err != nil {
 		return fmt.Errorf("get hostname: %w", err)
@@ -114,7 +144,7 @@ func run() error {
 		defaultWorkerID,
 	)
 
-	// 8. Configure the job processor.
+	// 9. Configure the job processor.
 	processorConfig := jobs.ProcessorConfig{
 		WorkerID:          workerID,
 		LeaseDuration:     30 * time.Second,
@@ -126,7 +156,7 @@ func run() error {
 
 	processor, err := jobs.NewProcessor(
 		jobRepository,
-		createVMHandler,
+		dispatcher,
 		processorConfig,
 	)
 	if err != nil {
@@ -135,7 +165,7 @@ func run() error {
 
 	log.Printf("AegisVM worker started: %s", workerID)
 
-	// 9. Handle graceful shutdown.
+	// 10. Handle graceful shutdown.
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
 		os.Interrupt,
@@ -143,13 +173,13 @@ func run() error {
 	)
 	defer stop()
 
-	// 10. Start reconciliation independently.
-	var reconciliationWG sync.WaitGroup
+	// 11. Start independent background schedulers.
+	var backgroundWG sync.WaitGroup
 
-	reconciliationWG.Add(1)
+	backgroundWG.Add(2)
 
 	go func() {
-		defer reconciliationWG.Done()
+		defer backgroundWG.Done()
 
 		runReconciliation(
 			ctx,
@@ -158,7 +188,17 @@ func run() error {
 		)
 	}()
 
-	// 11. Continuously poll and process jobs.
+	go func() {
+		defer backgroundWG.Done()
+
+		runBilling(
+			ctx,
+			billingService,
+			billingInterval,
+		)
+	}()
+
+	// 12. Continuously poll and process VM jobs.
 	for {
 		if ctx.Err() != nil {
 			break
@@ -191,20 +231,18 @@ func run() error {
 		log.Println("Job processed successfully")
 	}
 
-	// 12. Wait for reconciliation to finish before closing PostgreSQL.
+	// 13. Wait for both schedulers before closing PostgreSQL.
 	log.Println("AegisVM worker shutting down")
 
-	reconciliationWG.Wait()
+	backgroundWG.Wait()
 
-	log.Println("Reconciliation scheduler stopped")
+	log.Println("All background schedulers stopped")
 
 	return nil
 }
 
 // runReconciliation periodically scans VMs independently
 // of the job processor.
-//
-// Reconciliation errors are logged but never terminate job processing.
 func runReconciliation(
 	ctx context.Context,
 	service *reconciliation.Service,
@@ -232,8 +270,6 @@ func runReconciliation(
 		}
 	}
 }
-
-// reconcileOnce executes one complete reconciliation scan.
 
 // reconcileOnce executes one complete reconciliation scan.
 func reconcileOnce(
@@ -315,6 +351,66 @@ func reconcileOnce(
 		runtimeMissing,
 		inspectionErrors,
 		transitionIncomplete,
+	)
+}
+
+// runBilling periodically processes completed hourly usage intervals.
+//
+// Billing runs independently of VM provisioning and reconciliation.
+// Repeated execution is safe because the billing ledger enforces
+// unique tenant/session/hour identity.
+func runBilling(
+	ctx context.Context,
+	service *applicationbilling.Service,
+	interval time.Duration,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	log.Printf(
+		"Billing scheduler started: interval=%s",
+		interval,
+	)
+
+	// Process existing completed intervals immediately at startup.
+	billOnce(ctx, service)
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Billing scheduler shutting down")
+			return
+
+		case <-ticker.C:
+			billOnce(ctx, service)
+		}
+	}
+}
+
+// billOnce executes one complete billing run.
+func billOnce(
+	ctx context.Context,
+	service *applicationbilling.Service,
+) {
+	runAt := time.Now().UTC()
+
+	summary, err := service.Run(ctx, runAt)
+
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+
+		log.Printf("Billing run failed: %v", err)
+		return
+	}
+
+	log.Printf(
+		"Billing run completed: intervals_examined=%d entries_created=%d entries_skipped=%d completed_through=%s",
+		summary.IntervalsExamined,
+		summary.EntriesCreated,
+		summary.EntriesSkipped,
+		runAt.Truncate(time.Hour).Format(time.RFC3339),
 	)
 }
 

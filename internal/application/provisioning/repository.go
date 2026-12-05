@@ -32,6 +32,20 @@ type Repository interface {
 		expectedVersion int64,
 	) error
 
+	// UpdateStateAndOpenUsageSession atomically persists the VM's
+	// RUNNING transition and opens its usage session.
+	//
+	// The runtime must already have been verified as RUNNING before
+	// this method is called.
+	//
+	// expectedVersion protects against concurrent VM modifications.
+	UpdateStateAndOpenUsageSession(
+		ctx context.Context,
+		machine *domainvm.VM,
+		expectedVersion int64,
+		operationID string,
+	) error
+
 	// UpsertRuntimeInstance persists the runtime identity and its
 	// latest observed state. Repeated observations are idempotent.
 	UpsertRuntimeInstance(

@@ -267,6 +267,8 @@ func TestVMRepositoryUpsertRuntimeInstanceIntegration(t *testing.T) {
 		t.Fatalf("create VM: %v", err)
 	}
 
+	runtimeNow := time.Now().UTC()
+
 	instance := &appruntime.RuntimeInstance{
 		ID:          "sim-" + created.VM.ID,
 		VMID:        created.VM.ID,
@@ -275,6 +277,8 @@ func TestVMRepositoryUpsertRuntimeInstanceIntegration(t *testing.T) {
 		MemoryMB:    4096,
 		RuntimeType: appruntime.RuntimeTypeSimulator,
 		State:       appruntime.RuntimeStateCreated,
+		CreatedAt:   runtimeNow,
+		UpdatedAt:   runtimeNow,
 	}
 
 	// 1. First observation should insert a runtime record.
@@ -402,6 +406,8 @@ func TestVMRepositoryUpsertRuntimeInstanceIntegration(t *testing.T) {
 		MemoryMB:    4096,
 		RuntimeType: appruntime.RuntimeTypeSimulator,
 		State:       appruntime.RuntimeStateCreated,
+		CreatedAt:   instance.CreatedAt,
+		UpdatedAt:   instance.UpdatedAt,
 	}
 
 	err = repo.UpsertRuntimeInstance(ctx, duplicateRuntimeIdentity)
@@ -431,6 +437,302 @@ func TestVMRepositoryUpsertRuntimeInstanceIntegration(t *testing.T) {
 		t.Errorf(
 			"expected no runtime record for second VM, got %d",
 			count,
+		)
+	}
+}
+
+func moveIntegrationVMToProvisioning(
+	t *testing.T,
+	ctx context.Context,
+	repo *VMRepository,
+	tenantID string,
+	operationID string,
+) *domainvm.VM {
+	t.Helper()
+
+	machine, err := repo.GetByOperation(ctx, tenantID, operationID)
+	if err != nil {
+		t.Fatalf("get VM: %v", err)
+	}
+
+	for _, next := range []domainvm.State{
+		domainvm.StateScheduling,
+		domainvm.StateProvisioning,
+	} {
+		expectedVersion := machine.Version
+
+		if err := machine.Transition(next); err != nil {
+			t.Fatalf("transition VM to %s: %v", next, err)
+		}
+
+		if err := repo.UpdateState(ctx, machine, expectedVersion); err != nil {
+			t.Fatalf("persist VM state %s: %v", next, err)
+		}
+	}
+
+	return machine
+}
+
+func TestVMRepositoryUpdateStateAndOpenUsageSessionIntegration(t *testing.T) {
+	repo, pool, tenantID := setupVMIntegrationTest(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	command := newIntegrationCommand(
+		t,
+		tenantID,
+		integrationTestID(t, "request"),
+		integrationTestID(t, "vm"),
+		2,
+		4096,
+		integrationTestID(t, "operation"),
+	)
+
+	created, err := repo.CreateIdempotently(ctx, command)
+	if err != nil {
+		t.Fatalf("create VM: %v", err)
+	}
+
+	machine := moveIntegrationVMToProvisioning(
+		t,
+		ctx,
+		repo,
+		tenantID,
+		created.OperationID,
+	)
+
+	expectedVersion := machine.Version
+
+	if err := machine.Transition(domainvm.StateRunning); err != nil {
+		t.Fatalf("transition VM to RUNNING: %v", err)
+	}
+
+	// Persist the RUNNING transition and open the usage session atomically.
+	if err := repo.UpdateStateAndOpenUsageSession(
+		ctx,
+		machine,
+		expectedVersion,
+		created.OperationID,
+	); err != nil {
+		t.Fatalf("update VM and open usage session: %v", err)
+	}
+
+	// Verify the VM state and version.
+	var (
+		actualState   string
+		actualVersion int64
+	)
+
+	err = pool.QueryRow(ctx, `
+		SELECT state, version
+		FROM virtual_machines
+		WHERE tenant_id = $1 AND id = $2
+	`,
+		tenantID,
+		created.VM.ID,
+	).Scan(&actualState, &actualVersion)
+
+	if err != nil {
+		t.Fatalf("load updated VM: %v", err)
+	}
+
+	if actualState != string(domainvm.StateRunning) {
+		t.Errorf("VM state = %s, want RUNNING", actualState)
+	}
+
+	if actualVersion != expectedVersion+1 {
+		t.Errorf(
+			"VM version = %d, want %d",
+			actualVersion,
+			expectedVersion+1,
+		)
+	}
+
+	// Verify exactly one usage session was created with the right data.
+	var (
+		sessionCount int
+		openedBy     string
+		cpu          int
+		memoryMB     int64
+		isOpen       bool
+	)
+
+	err = pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*),
+			COALESCE(MAX(opened_by_operation_id), ''),
+			COALESCE(MAX(cpu), 0),
+			COALESCE(MAX(memory_mb), 0),
+			COALESCE(BOOL_OR(ended_at IS NULL), FALSE)
+		FROM usage_sessions
+		WHERE tenant_id = $1 AND vm_id = $2
+	`,
+		tenantID,
+		created.VM.ID,
+	).Scan(
+		&sessionCount,
+		&openedBy,
+		&cpu,
+		&memoryMB,
+		&isOpen,
+	)
+
+	if err != nil {
+		t.Fatalf("verify usage session: %v", err)
+	}
+
+	if sessionCount != 1 {
+		t.Fatalf("usage session count = %d, want 1", sessionCount)
+	}
+
+	if openedBy != created.OperationID {
+		t.Errorf(
+			"opened_by_operation_id = %s, want %s",
+			openedBy,
+			created.OperationID,
+		)
+	}
+
+	if cpu != 2 {
+		t.Errorf("session CPU = %d, want 2", cpu)
+	}
+
+	if memoryMB != 4096 {
+		t.Errorf("session memory = %d, want 4096", memoryMB)
+	}
+
+	if !isOpen {
+		t.Error("new usage session should be open")
+	}
+}
+
+func TestVMRepositoryUsageSessionFailureRollsBackVMUpdateIntegration(t *testing.T) {
+	repo, pool, tenantID := setupVMIntegrationTest(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	// Create the VM whose state we will attempt to update.
+	firstCommand := newIntegrationCommand(
+		t,
+		tenantID,
+		integrationTestID(t, "request"),
+		integrationTestID(t, "vm"),
+		2,
+		4096,
+		integrationTestID(t, "operation"),
+	)
+
+	firstCreated, err := repo.CreateIdempotently(ctx, firstCommand)
+	if err != nil {
+		t.Fatalf("create first VM: %v", err)
+	}
+
+	// Create another VM to obtain a valid operation belonging to
+	// a different VM in the same tenant.
+	secondCommand := newIntegrationCommand(
+		t,
+		tenantID,
+		integrationTestID(t, "request"),
+		integrationTestID(t, "vm"),
+		4,
+		8192,
+		integrationTestID(t, "operation"),
+	)
+
+	secondCreated, err := repo.CreateIdempotently(ctx, secondCommand)
+	if err != nil {
+		t.Fatalf("create second VM: %v", err)
+	}
+
+	machine := moveIntegrationVMToProvisioning(
+		t,
+		ctx,
+		repo,
+		tenantID,
+		firstCreated.OperationID,
+	)
+
+	expectedVersion := machine.Version
+
+	if err := machine.Transition(domainvm.StateRunning); err != nil {
+		t.Fatalf("transition VM to RUNNING: %v", err)
+	}
+
+	// The first VM is being updated, but the opening operation belongs
+	// to the second VM. The usage-session INSERT must fail.
+	err = repo.UpdateStateAndOpenUsageSession(
+		ctx,
+		machine,
+		expectedVersion,
+		secondCreated.OperationID,
+	)
+
+	if err == nil {
+		t.Fatal("expected usage-session insertion to fail")
+	}
+
+	// Verify that the VM update was rolled back.
+	var (
+		actualState   string
+		actualVersion int64
+	)
+
+	err = pool.QueryRow(ctx, `
+		SELECT state, version
+		FROM virtual_machines
+		WHERE tenant_id = $1 AND id = $2
+	`,
+		tenantID,
+		firstCreated.VM.ID,
+	).Scan(&actualState, &actualVersion)
+
+	if err != nil {
+		t.Fatalf("load VM after rollback: %v", err)
+	}
+
+	if actualState != string(domainvm.StateProvisioning) {
+		t.Errorf(
+			"VM state = %s, want PROVISIONING after rollback",
+			actualState,
+		)
+	}
+
+	if actualVersion != expectedVersion {
+		t.Errorf(
+			"VM version = %d, want unchanged version %d",
+			actualVersion,
+			expectedVersion,
+		)
+	}
+
+	// Verify no usage session was inserted for the first VM.
+	var sessionCount int
+
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM usage_sessions
+		WHERE tenant_id = $1 AND vm_id = $2
+	`,
+		tenantID,
+		firstCreated.VM.ID,
+	).Scan(&sessionCount)
+
+	if err != nil {
+		t.Fatalf("count usage sessions after rollback: %v", err)
+	}
+
+	if sessionCount != 0 {
+		t.Errorf(
+			"usage session count = %d, want 0 after rollback",
+			sessionCount,
 		)
 	}
 }

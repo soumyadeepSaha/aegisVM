@@ -87,6 +87,9 @@ func TestVMRepositoryListCandidatesIntegration(t *testing.T) {
 	}
 
 	// Persist runtime metadata for only the first VM.
+	// Persist runtime metadata for only the first VM.
+	runtimeNow := time.Now().UTC()
+
 	err = repo.UpsertRuntimeInstance(ctx, &appruntime.RuntimeInstance{
 		ID:          "sim-" + createdWithRuntime.VM.ID,
 		VMID:        createdWithRuntime.VM.ID,
@@ -95,6 +98,8 @@ func TestVMRepositoryListCandidatesIntegration(t *testing.T) {
 		MemoryMB:    4096,
 		RuntimeType: appruntime.RuntimeTypeSimulator,
 		State:       appruntime.RuntimeStateRunning,
+		CreatedAt:   runtimeNow,
+		UpdatedAt:   runtimeNow,
 	})
 	if err != nil {
 		t.Fatalf("persist runtime metadata: %v", err)

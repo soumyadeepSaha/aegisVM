@@ -112,15 +112,19 @@ provisioning:
 			return err
 		}
 
-		return h.transition(
+		// The runtime is verified as RUNNING.
+		// Persist the VM transition and open its billing session
+		// atomically in PostgreSQL.
+		return h.transitionAndOpenUsageSession(
 			ctx,
 			machine,
-			domainvm.StateRunning,
+			job.OperationID,
 		)
 
 	case domainvm.StateRunning:
-		// A previous attempt may have persisted RUNNING but crashed
-		// before the job was acknowledged. Verify the runtime again.
+		// A previous attempt may have committed the VM state and
+		// usage session but crashed before the job was acknowledged.
+		// Verify the runtime again without opening another session.
 		return h.ensureRuntimeRunning(ctx, machine)
 
 	case domainvm.StateFailed:
@@ -153,6 +157,31 @@ func (h *CreateVMHandler) transition(
 	}
 
 	if err := h.repo.UpdateState(ctx, machine, expectedVersion); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// transitionAndOpenUsageSession applies the RUNNING transition
+// and opens a billing usage session in one database transaction.
+func (h *CreateVMHandler) transitionAndOpenUsageSession(
+	ctx context.Context,
+	machine *domainvm.VM,
+	operationID string,
+) error {
+	expectedVersion := machine.Version
+
+	if err := machine.Transition(domainvm.StateRunning); err != nil {
+		return jobs.Permanent(err)
+	}
+
+	if err := h.repo.UpdateStateAndOpenUsageSession(
+		ctx,
+		machine,
+		expectedVersion,
+		operationID,
+	); err != nil {
 		return err
 	}
 

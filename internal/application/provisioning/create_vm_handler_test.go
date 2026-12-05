@@ -35,6 +35,10 @@ func (r *fakeProvisioningRepository) UpdateState(
 		return ErrVMNotFound
 	}
 
+	if machine == nil {
+		return errors.New("VM cannot be nil")
+	}
+
 	if r.machine.Version != expectedVersion {
 		return ErrConcurrentVMUpdate
 	}
@@ -49,9 +53,101 @@ func (r *fakeProvisioningRepository) UpdateState(
 	return nil
 }
 
+// UpdateStateAndOpenUsageSession simulates the atomic database operation
+// that transitions a VM to RUNNING and opens its usage session.
+func (r *fakeProvisioningRepository) UpdateStateAndOpenUsageSession(
+	ctx context.Context,
+	machine *domainvm.VM,
+	expectedVersion int64,
+	operationID string,
+) error {
+	if r.machine == nil {
+		return ErrVMNotFound
+	}
+
+	if machine == nil {
+		return errors.New("VM cannot be nil")
+	}
+
+	if operationID == "" {
+		return errors.New("operation ID is required")
+	}
+
+	if machine.ID != r.machine.ID ||
+		machine.TenantID != r.machine.TenantID {
+		return errors.New("VM identity mismatch")
+	}
+
+	if machine.State != domainvm.StateRunning {
+		return errors.New("usage session can only open for a RUNNING VM")
+	}
+
+	if r.machine.Version != expectedVersion {
+		return ErrConcurrentVMUpdate
+	}
+
+	if machine.Version != expectedVersion+1 {
+		return errors.New("invalid version increment")
+	}
+
+	// Simulate the atomic persistence operation.
+	// The VM state and usage session are recorded together.
+	r.machine = cloneVM(machine)
+	r.states = append(r.states, machine.State)
+	r.usageSessions = append(r.usageSessions, operationID)
+
+	return nil
+}
+
 func cloneVM(machine *domainvm.VM) *domainvm.VM {
 	copy := *machine
 	return &copy
+}
+
+type fakeProvisioningRepository struct {
+	machine          *domainvm.VM
+	states           []domainvm.State
+	runtimeInstances map[string]*appruntime.RuntimeInstance
+	upsertError      error
+	usageSessions    []string
+}
+
+func (r *fakeProvisioningRepository) UpsertRuntimeInstance(
+	ctx context.Context,
+	instance *appruntime.RuntimeInstance,
+) error {
+	if instance == nil {
+		return errors.New("runtime instance cannot be nil")
+	}
+
+	// Simulate a database persistence failure.
+	if r.upsertError != nil {
+		return r.upsertError
+	}
+
+	if r.runtimeInstances == nil {
+		r.runtimeInstances = make(
+			map[string]*appruntime.RuntimeInstance,
+		)
+	}
+
+	key := instance.TenantID + ":" + instance.VMID
+
+	existing := r.runtimeInstances[key]
+
+	// A VM must not silently switch runtime identities.
+	if existing != nil {
+		if existing.ID != instance.ID ||
+			existing.RuntimeType != instance.RuntimeType {
+			return ErrRuntimeIdentityConflict
+		}
+	}
+
+	// Store a copy to avoid sharing mutable pointers.
+	instanceCopy := *instance
+	r.runtimeInstances[key] = &instanceCopy
+
+	return nil
 }
 
 type fakeRuntime struct {
@@ -717,49 +813,4 @@ func TestCreateVMHandlerRejectsRuntimeIdentityConflict(t *testing.T) {
 	if repo.runtimeInstances[machine.TenantID+":"+machine.ID].ID != "different-runtime-id" {
 		t.Error("existing runtime identity was unexpectedly overwritten")
 	}
-}
-
-type fakeProvisioningRepository struct {
-	machine          *domainvm.VM
-	states           []domainvm.State
-	runtimeInstances map[string]*appruntime.RuntimeInstance
-	upsertError      error
-}
-
-func (r *fakeProvisioningRepository) UpsertRuntimeInstance(
-	ctx context.Context,
-	instance *appruntime.RuntimeInstance,
-) error {
-	if instance == nil {
-		return errors.New("runtime instance cannot be nil")
-	}
-
-	// Simulate a database persistence failure.
-	if r.upsertError != nil {
-		return r.upsertError
-	}
-
-	if r.runtimeInstances == nil {
-		r.runtimeInstances = make(
-			map[string]*appruntime.RuntimeInstance,
-		)
-	}
-
-	key := instance.TenantID + ":" + instance.VMID
-
-	existing := r.runtimeInstances[key]
-
-	// A VM must not silently switch runtime identities.
-	if existing != nil {
-		if existing.ID != instance.ID ||
-			existing.RuntimeType != instance.RuntimeType {
-			return ErrRuntimeIdentityConflict
-		}
-	}
-
-	// Store a copy to avoid sharing mutable pointers.
-	instanceCopy := *instance
-	r.runtimeInstances[key] = &instanceCopy
-
-	return nil
 }

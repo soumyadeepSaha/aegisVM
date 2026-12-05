@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	applicationprovisioning "github.com/soumyadeepSaha/aegisVM/internal/application/provisioning"
 	applicationvm "github.com/soumyadeepSaha/aegisVM/internal/application/vm"
 	"github.com/soumyadeepSaha/aegisVM/internal/domain/idempotency"
 	domainvm "github.com/soumyadeepSaha/aegisVM/internal/domain/vm"
@@ -98,6 +99,15 @@ func setupVMIntegrationTest(
 			`DELETE FROM idempotency_keys WHERE tenant_id = $1`,
 			tenantID,
 		)
+		// Usage sessions reference both VMs and operations.
+		_, err = pool.Exec(
+			cleanupCtx,
+			`DELETE FROM usage_sessions WHERE tenant_id = $1`,
+			tenantID,
+		)
+		if err != nil {
+			t.Errorf("clean up usage sessions: %v", err)
+		}
 		if err != nil {
 			t.Errorf("clean up idempotency records: %v", err)
 		}
@@ -722,4 +732,214 @@ func TestVMRepositoryCommitOutcomeRecoveryIntegration(t *testing.T) {
 			)
 		}
 	})
+}
+func TestVMRepositoryResolveUsageSessionCommitOutcomeCommittedIntegration(
+	t *testing.T,
+) {
+	repo, _, tenantID := setupVMIntegrationTest(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	command := newIntegrationCommand(
+		t,
+		tenantID,
+		integrationTestID(t, "request"),
+		integrationTestID(t, "vm"),
+		2,
+		4096,
+		integrationTestID(t, "operation"),
+	)
+
+	created, err := repo.CreateIdempotently(ctx, command)
+	if err != nil {
+		t.Fatalf("create VM: %v", err)
+	}
+
+	machine := moveIntegrationVMToProvisioning(
+		t,
+		ctx,
+		repo,
+		tenantID,
+		created.OperationID,
+	)
+
+	expectedVersion := machine.Version
+
+	if err := machine.Transition(domainvm.StateRunning); err != nil {
+		t.Fatalf("transition VM to RUNNING: %v", err)
+	}
+
+	// Simulate a transaction that committed successfully.
+	if err := repo.UpdateStateAndOpenUsageSession(
+		ctx,
+		machine,
+		expectedVersion,
+		created.OperationID,
+	); err != nil {
+		t.Fatalf("commit VM and usage session: %v", err)
+	}
+
+	// Simulate the application losing the commit acknowledgement.
+	simulatedCommitError := errors.New("simulated lost commit acknowledgement")
+
+	err = repo.resolveUsageSessionCommitOutcome(
+		machine,
+		expectedVersion,
+		created.OperationID,
+		simulatedCommitError,
+	)
+
+	if err != nil {
+		t.Fatalf("expected recovery to confirm commit, got: %v", err)
+	}
+}
+
+func TestVMRepositoryResolveUsageSessionCommitOutcomeUnknownIntegration(
+	t *testing.T,
+) {
+	repo, _, tenantID := setupVMIntegrationTest(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	command := newIntegrationCommand(
+		t,
+		tenantID,
+		integrationTestID(t, "request"),
+		integrationTestID(t, "vm"),
+		2,
+		4096,
+		integrationTestID(t, "operation"),
+	)
+
+	created, err := repo.CreateIdempotently(ctx, command)
+	if err != nil {
+		t.Fatalf("create VM: %v", err)
+	}
+
+	machine := moveIntegrationVMToProvisioning(
+		t,
+		ctx,
+		repo,
+		tenantID,
+		created.OperationID,
+	)
+
+	expectedVersion := machine.Version
+
+	if err := machine.Transition(domainvm.StateRunning); err != nil {
+		t.Fatalf("transition VM to RUNNING: %v", err)
+	}
+
+	// Deliberately do not commit the RUNNING transition
+	// or create a usage session.
+	simulatedCommitError := errors.New("simulated lost commit acknowledgement")
+
+	err = repo.resolveUsageSessionCommitOutcome(
+		machine,
+		expectedVersion,
+		created.OperationID,
+		simulatedCommitError,
+	)
+
+	if !errors.Is(
+		err,
+		applicationprovisioning.ErrUsageSessionCommitOutcomeUnknown,
+	) {
+		t.Fatalf(
+			"expected unknown commit outcome, got: %v",
+			err,
+		)
+	}
+}
+func TestVMRepositoryResolveUsageSessionCommitOutcomeInconsistentIntegration(
+	t *testing.T,
+) {
+	repo, pool, tenantID := setupVMIntegrationTest(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	command := newIntegrationCommand(
+		t,
+		tenantID,
+		integrationTestID(t, "request"),
+		integrationTestID(t, "vm"),
+		2,
+		4096,
+		integrationTestID(t, "operation"),
+	)
+
+	created, err := repo.CreateIdempotently(ctx, command)
+	if err != nil {
+		t.Fatalf("create VM: %v", err)
+	}
+
+	machine := moveIntegrationVMToProvisioning(
+		t,
+		ctx,
+		repo,
+		tenantID,
+		created.OperationID,
+	)
+
+	expectedVersion := machine.Version
+
+	if err := machine.Transition(domainvm.StateRunning); err != nil {
+		t.Fatalf("transition VM to RUNNING: %v", err)
+	}
+
+	if err := repo.UpdateStateAndOpenUsageSession(
+		ctx,
+		machine,
+		expectedVersion,
+		created.OperationID,
+	); err != nil {
+		t.Fatalf("commit VM and usage session: %v", err)
+	}
+
+	// Deliberately corrupt the session's resource snapshot.
+	_, err = pool.Exec(ctx, `
+		UPDATE usage_sessions
+		SET cpu = 4
+		WHERE tenant_id = $1
+			AND vm_id = $2
+			AND opened_by_operation_id = $3
+	`,
+		tenantID,
+		machine.ID,
+		created.OperationID,
+	)
+	if err != nil {
+		t.Fatalf("alter usage session for test: %v", err)
+	}
+
+	simulatedCommitError := errors.New("simulated lost commit acknowledgement")
+
+	err = repo.resolveUsageSessionCommitOutcome(
+		machine,
+		expectedVersion,
+		created.OperationID,
+		simulatedCommitError,
+	)
+
+	if !errors.Is(
+		err,
+		applicationprovisioning.ErrUsageSessionCommitOutcomeUnknown,
+	) {
+		t.Fatalf(
+			"expected unknown commit outcome for inconsistent data, got: %v",
+			err,
+		)
+	}
 }
